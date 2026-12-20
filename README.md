@@ -6,7 +6,7 @@ Left 4 Dead 2 原创武器模组与插件皮肤发布仓库（作者：Kanouaya�
 
 | 模组名称 | 替换武器 | 最新版本 | 前置依赖 | 源码 | 下载 |
 | --- | --- | --- | --- | --- | --- |
-| **[Kanouaya] Apex 平行步枪 · 最高段位** | AK-47 | `v0.1.2`（插件 `0.35.53`） | Left4Neko (L4N) | [`flatline/`](./flatline) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v0.1.2) |
+| **[Kanouaya] Apex 平行步枪 · 最高段位** | AK-47 | `v0.1.2` | Left4Neko (L4N) | [`flatline/`](./flatline) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v0.1.2) |
 
 ---
 
