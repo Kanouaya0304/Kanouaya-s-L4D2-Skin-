@@ -4,9 +4,9 @@ Left 4 Dead 2 原创武器模组与插件皮肤发布仓库（作者：Kanouaya�
 
 ## 模组一览
 
-| 模组名称 | 替换武器 | 最新版本 | 前置依赖 | 下载 |
-| --- | --- | --- | --- | --- |
-| **[Kanouaya] Apex 平行步枪 · 最高段位** | AK-47 | `v0.1.2`（插件 `0.35.53`） | Left4Neko (L4N) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v0.1.2) |
+| 模组名称 | 替换武器 | 最新版本 | 前置依赖 | 源码 | 下载 |
+| --- | --- | --- | --- | --- | --- |
+| **[Kanouaya] Apex 平行步枪 · 最高段位** | AK-47 | `v0.1.2`（插件 `0.35.53`） | Left4Neko (L4N) | [`flatline/`](./flatline) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v0.1.2) |
 
 ---
 
@@ -22,6 +22,10 @@ Left 4 Dead 2 原创武器模组与插件皮肤发布仓库（作者：Kanouaya�
   - 检视时暂停跑步、下蹲、滑铲与移动摆动并在结束后恢复，推击可即时打断检视动作与音效；
   - 右侧武器栏替换为 `256×64` Apex 原版平行步枪 HUD 图标；
   - 轻量化 PBR 材质包（70.9 MB）与 D3D9 渲染性能优化。
+
+### 开源源码
+- 插件 C11 源码、Direct3D 9 HLSL 着色器、第三人称 `.vmt` 材质定义、单元测试与构建脚本位于 **[`flatline/`](./flatline)**（详见 [flatline/README.md](./flatline/README.md)）。
+- 为保持仓库轻量与版权清晰，由原版游戏素材生成的二进制数据头及大体积资源包未纳入 Git 历史，请直接从 Releases 获取完整发行包。
 
 ### 安装与升级（需要已安装 Left4Neko / L4N）
 1. 退出游戏，在 Steam 库中右键 **Left 4 Dead 2 → 管理 → 浏览本地文件**，打开游戏根目录（与 `left4dead2.exe` 同级）。

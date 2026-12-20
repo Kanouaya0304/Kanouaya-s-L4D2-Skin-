@@ -1,0 +1,28 @@
+"VertexLitGeneric"
+{
+ "$basetexture" "models/weapons/apex_flatline_toptier_kanou/flatline_r2_albedo"
+ "$bumpmap" "models/weapons/apex_flatline_toptier_kanou/flatline_r2_normal"
+ "$phong" "1"
+ "$phongexponent" "48"
+ "$phongboost" "2.20"
+ "$phongfresnelranges" "[0.32 0.72 1]"
+ "$envmap" "env_cubemap"
+ "$envmaptint" "[0.44 0.44 0.44]"
+ "$model" "1"
+ "$nodecal" "1"
+ "$surfaceprop" "metal"
+ "$detail" "models/weapons/apex_flatline_toptier_kanou/flatline_r2_body_emissive"
+ "$detailscale" "1"
+ "$detailblendmode" "5"
+ "$detailblendfactor" "1.300"
+ "Proxies"
+ {
+  "Sine"
+  {
+   "sineperiod" "1.8"
+   "sinemin" "1.05"
+   "sinemax" "1.55"
+   "resultVar" "$detailblendfactor"
+  }
+ }
+}

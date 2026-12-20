@@ -1,0 +1,46 @@
+# Build artifacts & caches
+build/
+out/
+dist/
+work/
+logs/
+*.obj
+*.o
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.dll
+*.exe
+
+# Mod & game binary assets (distributed via GitHub Releases)
+*.vpk
+*.kmat
+*.ksfx
+*.vtf
+*.mdl
+*.vvd
+*.vtx
+*.wav
+*.mp3
+*.m4a
+*.m4s
+*.mp4
+*.zip
+*.7z
+
+# Generated heavy C asset headers (not committed to pure-source tree)
+flatline/src/vfx_textures_dds.h
+flatline/src/vfx_muzzle_assets.h
+flatline/src/ammo_display_assets.h
+flatline/src/vfx_vent_shell_mesh.h
+flatline/src/vent_anim_data.h
+flatline/src/pbr_shaders_cso.h
+
+# Python & IDE
+__pycache__/
+*.pyc
+.vs/
+.vscode/
+*.ini
+!flatline/inspect_fixture.ini
