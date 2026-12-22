@@ -420,6 +420,8 @@ static void reset_raw_punch_tracking(void)
     plugin.has_last_raw_punch = false;
 }
 
+static ShellEjectPool shell_eject_pool;
+
 static void discard_vfx(bool all)
 {
     plugin.reload_active = false;
@@ -439,6 +441,7 @@ static void discard_vfx(bool all)
     plugin.burst_active = false;
     plugin.hipfire_suppress_jolt = false;
     loco_rt.muzzle_active = false;
+    shell_eject_pool = (ShellEjectPool){0};
     reset_raw_punch_tracking();
     reset_drift();
     if(all) vfx_d3d9_discard_frames();
@@ -461,6 +464,7 @@ static void reset_recoil_tracking(void)
 static void trigger_recoil_once(ULONGLONG now)
 {
     if (!plugin.shoulder && now >= plugin.last_recoil_ms + 40) {
+        shell_eject_request(&shell_eject_pool,now);
         ads_trigger_recoil(&plugin.ads);
         plugin.last_recoil_ms = now;
         loco_rt.muzzle_active = true;
@@ -524,6 +528,7 @@ static void init_config(void)
     loco_rt.has_prev_cam = false;
     loco_rt.has_prev_view_z = false;
     loco_rt.muzzle_active = false;
+    shell_eject_pool = (ShellEjectPool){0};
 }
 
 // All log writes occur under lock.
@@ -3041,6 +3046,7 @@ static void tick_frame(void *view_setup)
         reset_raw_punch_tracking();
         plugin.last_recoil_ms = 0;
         loco_rt.muzzle_active = false;
+        shell_eject_pool = (ShellEjectPool){0};
         vfx_d3d9_discard_viewmodel();
         log_line("Flatline shoulder=%d camera=%s", shoulder, shoulder ? "native" : "viewmodel");
     }
@@ -3169,6 +3175,7 @@ static void tick_frame(void *view_setup)
         float vel[3] = {0};
         bool have_vel = read_netvar(game.player, loco_rt.net_vel, vel, sizeof(vel)) &&
                         isfinite(vel[0]) && isfinite(vel[1]);
+        if (!have_vel || !isfinite(vel[2])) vel[2]=0;
         if (!have_vel && plugin.camera_valid && loco_rt.has_prev_cam && dt > 1e-4f && dt < 0.25f) {
             const float vx = (plugin.cam_origin[0] - loco_rt.prev_cam[0]) / dt;
             const float vy = (plugin.cam_origin[1] - loco_rt.prev_cam[1]) / dt;
@@ -3214,6 +3221,7 @@ static void tick_frame(void *view_setup)
         } else {
             loco_rt.has_prev_view_z = false;
         }
+        for(int i=0;i<3;i++) shell_eject_pool.player[i]=have_vel?vel[i]:0;
         float vel_fwd = 0.0f, vel_right = 0.0f, speed_xy = 0.0f;
         if (have_vel && plugin.camera_valid) {
             const float yaw = plugin.cam_angles[1] * 0.017453292519943295f;
@@ -3574,7 +3582,7 @@ static bool read_studio_bone_info(const void *studiohdr, int32_t *out_numbones, 
 
 static bool resolve_attachments_from_bones(const void *studiohdr, const void *bones,
                                            VfxAttachPose out[ATTACHMENT_COUNT], unsigned *bound,
-                                           VfxAttachPose *base_out, VfxAttachPose *muzzle_out)
+                                           VfxAttachPose *base_out, VfxAttachPose *muzzle_out, VfxAttachPose *shell_out)
 {
     StudioAttachments a;
     if (!bones || !read_studio_attachments(studiohdr, &a))
@@ -3583,7 +3591,7 @@ static bool resolve_attachments_from_bones(const void *studiohdr, const void *bo
         return true;
 
     for (int32_t i = 0; i < a.count && (*bound < ATTACHMENT_COUNT || !base_out->valid ||
-                                        (muzzle_out && !muzzle_out->valid)); ++i) {
+                                        (shell_out && !shell_out->valid) || (muzzle_out && !muzzle_out->valid)); ++i) {
         int32_t bone;
         const char *name;
         size_t available;
@@ -3595,9 +3603,14 @@ static bool resolve_attachments_from_bones(const void *studiohdr, const void *bo
             base_out->valid = finite_pose(base_out->mat);
             continue;
         }
-        if (muzzle_out && !muzzle_out->valid && available >= sizeof("muzzle_flash") &&
-            memory_access(name, sizeof("muzzle_flash"), false) &&
-            !memcmp(name, "muzzle_flash", sizeof("muzzle_flash"))) {
+        VfxAttachPose *target=NULL;
+        if (shell_out && !shell_out->valid && !memcmp(name,"shell",sizeof("shell")))
+            target=shell_out;
+        else if (muzzle_out && !muzzle_out->valid && available >= sizeof("muzzle_flash") &&
+                 memory_access(name,sizeof("muzzle_flash"),false) &&
+                 !memcmp(name,"muzzle_flash",sizeof("muzzle_flash")))
+            target=muzzle_out;
+        if(target) {
             Matrix3x4 b, local;
             memcpy(b, (const unsigned char *)bones + bone * sizeof(b), sizeof(b));
             memcpy(local, entry + STUDIOATTACH_LOCAL_OFFSET, sizeof(local));
@@ -3606,11 +3619,11 @@ static bool resolve_attachments_from_bones(const void *studiohdr, const void *bo
                 for (unsigned c = 0; c < 4; ++c) {
                     const float value = b[r][0] * local[0][c] + b[r][1] * local[1][c] +
                                         b[r][2] * local[2][c] + (c == 3 ? b[r][3] : 0.0f);
-                    muzzle_out->mat[r][c] = value;
+                    target->mat[r][c] = value;
                     finite &= isfinite(value);
                 }
             }
-            muzzle_out->valid = finite;
+            target->valid = finite;
             continue;
         }
         const size_t name_size = sizeof("fx_l_hex_01");
@@ -4015,6 +4028,7 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
         materials == plugin.materials &&
         use_d3d9_vfx() && plugin.d3d9_was_active && !plugin.map_transitioning &&
         vfx_d3d9_prepare_snapshot(&snapshot);
+    const bool need_shell = submit && shell_eject_pool.pending && !plugin.shoulder;
     if (submit) {
         if (!plugin.vfx_clock_started) {
             plugin.vfx_clock_start = now;
@@ -4071,11 +4085,12 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
             snapshot.sim.cam_forward[i] = -snapshot.view[8 + i];
         }
         unsigned bound = 0;
+        VfxAttachPose shell_pose={0};
         const bool bone_path = resolve_attachments_from_bones(studiohdr, draw_bones, snapshot.sim.attachments,
                                                               &bound, &snapshot.sim.base_pose,
-                                                              &snapshot.sim.muzzle_pose);
+                                                              &snapshot.sim.muzzle_pose,&shell_pose);
         snapshot.used_bones = bone_path && (bound > 0 || snapshot.sim.base_pose.valid);
-        if (!bone_path || !snapshot.sim.base_pose.valid ||
+        if ((need_shell && snapshot.pbr.active && !shell_pose.valid) || !bone_path || !snapshot.sim.base_pose.valid ||
             (snapshot.sim.muzzle_active && !snapshot.sim.muzzle_pose.valid)) {
             AttachmentMatrix attachment = METHOD(AttachmentMatrix, renderable, RENDERABLE_GetAttachmentMatrix);
             if (attachment) {
@@ -4101,6 +4116,21 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
                         base_from_core(corr.valid ? fixed_core : core, &snapshot.sim.base_pose);
                     }
                 }
+                if (need_shell && snapshot.pbr.active && !shell_pose.valid && lookup) {
+                    const int shell_idx = lookup(renderable, "shell");
+                    float m[3][4];
+                    const bool nested = in_internal_attach_query;
+                    in_internal_attach_query = true;
+                    const bool got_m = shell_idx > 0 && attachment(renderable, shell_idx, m);
+                    in_internal_attach_query = nested;
+                    if (got_m) {
+                        if (corr.valid)
+                            ads_apply_bone_lock(corr.world_corr, &m, &shell_pose.mat, 1);
+                        else
+                            memcpy(shell_pose.mat, m, sizeof(m));
+                        shell_pose.valid = finite_pose(shell_pose.mat);
+                    }
+                }
                 if (snapshot.sim.muzzle_active && !snapshot.sim.muzzle_pose.valid && lookup) {
                     const int muzzle_idx = lookup(renderable, "muzzle_flash");
                     float m[3][4];
@@ -4124,6 +4154,13 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
             model == plugin.active_model &&
             handle == plugin.active_vm_handle && weapon == plugin.ads_weapon &&
             use_d3d9_vfx() && plugin.d3d9_was_active && !plugin.map_transitioning;
+        if(current && snapshot.pbr.active && !snapshot.pbr.world && !plugin.shoulder) {
+            if(shell_eject_pool.pending && shell_pose.valid)
+                shell_eject_spawn(&shell_eject_pool,shell_pose.mat,now);
+            for(unsigned i=0;i<SHELL_EJECT_MAX;i++)
+                if(shell_eject_sample(&shell_eject_pool.items[i],now,&snapshot.pbr.shells[snapshot.pbr.shell_count]))
+                    ++snapshot.pbr.shell_count;
+        }
         if (current && now >= plugin.last_drift_ms) {
             const float dt = plugin.last_drift_ms ? (float)(now - plugin.last_drift_ms) * 0.001f : 0;
             vfx_drift_tick(&plugin.drift_pool, &snapshot.sim, dt);

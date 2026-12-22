@@ -1,3 +1,5 @@
+#include "shell_eject_assets.h"
+#include "shell_eject_shaders_cso.h"
 // Included once by vfx_d3d9.c. Device lifetime and queue serialization belong to VFX.
 #include "pbr_d3d9.h"
 #include "pbr_shaders_cso.h"
@@ -38,6 +40,12 @@ static struct {
     IDirect3DVertexDeclaration9 *ammo_layout;
     IDirect3DVertexShader9 *ammo_vs;
     IDirect3DPixelShader9 *ammo_ps;
+    IDirect3DTexture9 *shell_eject_tex[3];
+    IDirect3DVertexBuffer9 *shell_eject_vb;
+    IDirect3DIndexBuffer9 *shell_eject_ib;
+    IDirect3DVertexDeclaration9 *shell_eject_layout;
+    IDirect3DVertexShader9 *shell_eject_vs;
+    IDirect3DPixelShader9 *shell_eject_ps;
     IDirect3DSurface9 *rt, *ds;
     DWORD crc_table[16][256];
     bool crc_fold;
@@ -129,6 +137,12 @@ static void pbr_free(void)
     RELEASE(IDirect3DVertexDeclaration9,bm.ammo_layout);
     RELEASE(IDirect3DVertexShader9,bm.ammo_vs);
     RELEASE(IDirect3DPixelShader9,bm.ammo_ps);
+    for(int i=0;i<3;i++) RELEASE(IDirect3DTexture9,bm.shell_eject_tex[i]);
+    RELEASE(IDirect3DVertexBuffer9,bm.shell_eject_vb);
+    RELEASE(IDirect3DIndexBuffer9,bm.shell_eject_ib);
+    RELEASE(IDirect3DVertexDeclaration9,bm.shell_eject_layout);
+    RELEASE(IDirect3DVertexShader9,bm.shell_eject_vs);
+    RELEASE(IDirect3DPixelShader9,bm.shell_eject_ps);
     RELEASE(IDirect3DVertexDeclaration9,bm.layout);
     for (unsigned i=0;i<2;i++) {
         RELEASE(IDirect3DVertexShader9,bm.vs[i]);
@@ -546,6 +560,51 @@ static bool pbr_shape(const KMATChunk *c)
 
 #define AMMO_ROW(l,r,y,z,ny,nz,v,k) \
     {l,y+.012f*(ny),z+.012f*(nz),0,v,k},{r,y+.012f*(ny),z+.012f*(nz),1,v,k}
+static HRESULT pbr_upload_shell_eject(IDirect3DDevice9 *dev)
+{
+    static const D3DVERTEXELEMENT9 decl[]={
+        {0,0,D3DDECLTYPE_FLOAT3,0,D3DDECLUSAGE_POSITION,0},
+        {0,12,D3DDECLTYPE_FLOAT3,0,D3DDECLUSAGE_NORMAL,0},
+        {0,24,D3DDECLTYPE_FLOAT2,0,D3DDECLUSAGE_TEXCOORD,0},
+        {0,32,D3DDECLTYPE_FLOAT4,0,D3DDECLUSAGE_TANGENT,0},D3DDECL_END()
+    };
+    HRESULT hr;
+    void *data;
+    TRY(DEVICE(CreateVertexBuffer,sizeof(shell_eject_vertices),D3DUSAGE_WRITEONLY,0,D3DPOOL_DEFAULT,&bm.shell_eject_vb,NULL));
+    TRY(IDirect3DVertexBuffer9_Lock(bm.shell_eject_vb,0,sizeof(shell_eject_vertices),&data,0));
+    memcpy(data,shell_eject_vertices,sizeof(shell_eject_vertices));
+    TRY(IDirect3DVertexBuffer9_Unlock(bm.shell_eject_vb));
+    TRY(DEVICE(CreateIndexBuffer,sizeof(shell_eject_indices),D3DUSAGE_WRITEONLY,D3DFMT_INDEX16,D3DPOOL_DEFAULT,&bm.shell_eject_ib,NULL));
+    TRY(IDirect3DIndexBuffer9_Lock(bm.shell_eject_ib,0,sizeof(shell_eject_indices),&data,0));
+    memcpy(data,shell_eject_indices,sizeof(shell_eject_indices));
+    TRY(IDirect3DIndexBuffer9_Unlock(bm.shell_eject_ib));
+    TRY(DEVICE(CreateVertexDeclaration,decl,&bm.shell_eject_layout));
+    TRY(DEVICE(CreateVertexShader,(const DWORD*)shell_eject_vs30,&bm.shell_eject_vs));
+    TRY(DEVICE(CreatePixelShader,(const DWORD*)shell_eject_ps30,&bm.shell_eject_ps));
+    static const BYTE *const blocks[]={shell_eject_col_ao,shell_eject_spc_gls,shell_eject_nml};
+    static const UINT sizes[]={sizeof(shell_eject_col_ao),sizeof(shell_eject_spc_gls),sizeof(shell_eject_nml)};
+    enum { W=128, ROW=W*4, SIZE=ROW*W };
+    for(int i=0;i<3;i++)
+        TRY(DEVICE(CreateTexture,W,W,1,0,D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&bm.shell_eject_tex[i],NULL));
+    IDirect3DTexture9 *stage=NULL;
+    TRY(DEVICE(CreateTexture,W,W,1,0,D3DFMT_A8R8G8B8,D3DPOOL_SYSTEMMEM,&stage,NULL));
+    BYTE *raw=malloc(SIZE);
+    if(!raw) hr=E_OUTOFMEMORY;
+    for(int i=0;i<3 && SUCCEEDED(hr);i++) {
+        D3DLOCKED_RECT lock;
+        if(!pbr_decode(blocks[i],sizes[i],raw,SIZE)) { hr=E_INVALIDARG; break; }
+        hr=IDirect3DTexture9_LockRect(stage,0,&lock,NULL,0);
+        if(FAILED(hr)) break;
+        for(int y=0;y<W;y++) memcpy((BYTE*)lock.pBits+y*lock.Pitch,raw+y*ROW,ROW);
+        hr=IDirect3DTexture9_UnlockRect(stage,0);
+        if(SUCCEEDED(hr)) hr=DEVICE(UpdateTexture,(IDirect3DBaseTexture9*)stage,
+                                                (IDirect3DBaseTexture9*)bm.shell_eject_tex[i]);
+    }
+    free(raw);
+    RELEASE(IDirect3DTexture9,stage);
+    return hr;
+}
+
 static HRESULT pbr_upload_ammo(IDirect3DDevice9 *dev)
 {
     static const D3DVERTEXELEMENT9 decl[]={
@@ -706,6 +765,7 @@ static HRESULT pbr_upload(IDirect3DDevice9 *dev)
     TRY(DEVICE(CreateVertexShader,(const DWORD*)pbr_resolve_vs30,&bm.vs[1]));
     TRY(DEVICE(CreatePixelShader,(const DWORD*)pbr_resolve_ps30,&bm.ps[1]));
     TRY(pbr_upload_ammo(dev));
+    TRY(pbr_upload_shell_eject(dev));
     // The optional world programs must never prevent a viewmodel upload.
     bool compatible=bm.header.version==3 && bm.header.bone_count==22;
     for(unsigned k=0;compatible && k<22;k++)
@@ -1075,6 +1135,38 @@ static HRESULT pbr_draw_ammo(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s)
 
 
 
+static HRESULT pbr_draw_shell_eject(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,const PBROverrideEnv *e)
+{
+    if(!s->shell_count || s->world) return S_OK;
+    if(s->shell_count>SHELL_EJECT_MAX) return E_INVALIDARG;
+    HRESULT hr;
+    TRY(DEVICE(SetRenderState,D3DRS_ZENABLE,TRUE));
+    TRY(DEVICE(SetRenderState,D3DRS_ZWRITEENABLE,TRUE));
+    TRY(DEVICE(SetRenderState,D3DRS_ZFUNC,D3DCMP_LESSEQUAL));
+    TRY(DEVICE(SetRenderState,D3DRS_DEPTHBIAS,0));
+    TRY(DEVICE(SetRenderState,D3DRS_SLOPESCALEDEPTHBIAS,0));
+    TRY(DEVICE(SetRenderState,D3DRS_ALPHABLENDENABLE,FALSE));
+    TRY(DEVICE(SetRenderState,D3DRS_CULLMODE,D3DCULL_NONE));
+    for(UINT i=0;i<3;i++)
+        TRY(pbr_sampler(dev,i,(IDirect3DBaseTexture9*)bm.shell_eject_tex[i],i!=2,false));
+    TRY(DEVICE(SetVertexDeclaration,bm.shell_eject_layout));
+    TRY(DEVICE(SetVertexShader,bm.shell_eject_vs));
+    TRY(DEVICE(SetPixelShader,bm.shell_eject_ps));
+    TRY(DEVICE(SetStreamSource,0,bm.shell_eject_vb,0,sizeof(shell_eject_vertices[0])));
+    TRY(DEVICE(SetIndices,bm.shell_eject_ib));
+    TRY(DEVICE(SetVertexShaderConstantF,20,e->eye,1));
+    TRY(DEVICE(SetPixelShaderConstantF,1,e->tint,1));
+    for(unsigned i=0;i<s->shell_count;i++) {
+        const ShellEjectInstance *b=&s->shells[i];
+        float params[4]={e->env_scale,b->age_norm,(float)e->lights,e->light_scale};
+        TRY(DEVICE(SetPixelShaderConstantF,2,params,1));
+        TRY(DEVICE(SetVertexShaderConstantF,16,b->mat[0],3));
+        TRY(DEVICE(DrawIndexedPrimitive,D3DPT_TRIANGLELIST,0,0,sizeof(shell_eject_vertices)/sizeof(shell_eject_vertices[0]),
+                   0,sizeof(shell_eject_indices)/sizeof(WORD)/3));
+    }
+    return S_OK;
+}
+
 static HRESULT pbr_draw(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,PBRHost *h,bool live_mode)
 {
     HRESULT hr;
@@ -1130,7 +1222,8 @@ static HRESULT pbr_draw(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,PBRHost 
     float vb=brightness_scale(s->has_brightness,s->vfx_bright_scale);
     float params[3][4]={{1,1,x,y},{.50f*pbr_clamp(vb,0,1.6f),1.25f,1.25f,1.07f},{(float)h->vp.X,(float)h->vp.Y,x,y}};
     TRY(DEVICE(SetPixelShaderConstantF,0,params[0],3));
-    return pbr_parts(dev,s,true,e,live_mode);
+    TRY(pbr_parts(dev,s,true,e,live_mode));
+    return pbr_draw_shell_eject(dev,s,e);
 }
 
 long pbr_d3d9_render_override(void *device,const PBRFrameSnapshot *s,const float *view,

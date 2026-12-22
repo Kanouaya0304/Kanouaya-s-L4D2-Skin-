@@ -7,6 +7,7 @@
 #include "sdk_offsets.h"
 #include "vfx_d3d9.h"
 #include "pbr_surfaces.h"
+#include "shell_eject_assets.h"
 #include "vfx_textures_dds.h"
 #include "vfx_muzzle_assets.h"
 
@@ -1556,6 +1557,18 @@ static void test_device(bool fallback)
     pbr_d3d9_set_pack_path(bad);
     assert(!pbr_d3d9_get_stats().pack_loaded && pbr_d3d9_get_stats().failed);
     assert(DeleteFileW(bad));
+    assert(sizeof(shell_eject_vertices)/sizeof(shell_eject_vertices[0])==180 && sizeof(shell_eject_indices)/sizeof(WORD)==648);
+    for(int i=0;i<648;i++) assert(shell_eject_indices[i]<180);
+    for(int i=0;i<180;i++) {
+        const float *v=shell_eject_vertices[i];
+        assert(fabsf(v[3]*v[8]+v[4]*v[9]+v[5]*v[10])<.00001f);
+        assert(fabsf(v[8]*v[8]+v[9]*v[9]+v[10]*v[10]-1)<.00001f && fabsf(v[11])==1);
+    }
+    assert(sizeof(shell_eject_col_ao)+sizeof(shell_eject_spc_gls)+sizeof(shell_eject_nml)<3*128*128*4);
+    PBRFrameSnapshot shell_frame={.active=true,.shell_count=SHELL_EJECT_MAX};
+    assert(pbr_d3d9_render_override(&d->iface,&shell_frame,NULL,NULL,NULL)==S_FALSE);
+    assert(!d->captures && !d->draws);
+
     assert(vfx_d3d9_is_ready() && vfx_d3d9_is_healthy() && d->refs == 2 && d->table.Reset != overlay_reset);
     VfxFrameSnapshot s = snapshot();
     const unsigned generation = vfx_d3d9_get_stats().device_generation;

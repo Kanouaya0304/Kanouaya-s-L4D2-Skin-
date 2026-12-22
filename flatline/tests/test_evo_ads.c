@@ -2034,8 +2034,76 @@ static void test_boss_precedence(void)
     puts("PASS Boss arbitration: 28/30 direct -> 30, one-point boss -> 29, feedback once");
 }
 
+#include "pbr_d3d9.h"
+static void test_shells(void)
+{
+    ShellEjectPool p={0};
+    float m[3][4]={{0.342038450f,0.000027030f,-0.939685940f,19.819789000f},
+        {-0.817963660f,0.492239000f,-0.297718320f,-4.445323000f},
+        {0.462542030f,0.870460090f,0.168386770f,-3.920959000f}};
+    ShellEjectInstance a,b;
+    shell_eject_request(&p,100);
+    assert(!p.items[0].life);
+    shell_eject_spawn(&p,m,101);
+    ShellEject *s=p.items;
+    assert(s->life>=.55f && s->life<=.70f);
+    ShellEjectPool moving={.player={21,-40,87}};
+    shell_eject_request(&moving,100);shell_eject_spawn(&moving,m,101);
+    for(int i=0;i<3;i++) near(moving.items[0].velocity[i]-s->velocity[i],moving.player[i],.00002);
+    float hold[3][4]={{0.337418068f,0.007288233f,-0.941326668f,23.424508936f},
+        {-0.014182491f,0.999895779f,0.002657990f,-0.382991351f},
+        {0.941247941f,0.012453510f,0.337486266f,-4.797728328f}};
+    for(int pose=0;pose<2;pose++) {
+        ShellEjectPool shots={0};
+        float up=0;
+        for(int j=0;j<2048;j++) {
+            ShellEject *shot=shots.items+shots.next;
+            shell_eject_request(&shots,1);shell_eject_spawn(&shots,pose?hold:m,1);
+            assert(shot->velocity[0]>36 && -shot->velocity[1]>6);
+            assert(shot->origin[1]<0 && (!pose || shot->velocity[2]>57));
+            up+=shot->velocity[2];
+        }
+        assert(up>2048*10);
+    }
+    assert(shell_eject_sample(s,101,&a)&&shell_eject_sample(s,201,&b));
+    for(int i=0;i<3;i++) near(a.mat[i][3],m[i][3]+.25*s->basis[i][0],.00001);
+    double travel=(1-exp(-.03))/.3;
+    near(b.mat[2][3],a.mat[2][3]+travel*s->velocity[2]-400*(.1-travel)/.3,.0001);
+    assert(fabs(a.mat[0][2]-b.mat[0][2])>.001);
+    for(int i=0;i<3;i++) for(int j=0;j<3;j++) {
+        float dot=0;
+        for(int k=0;k<3;k++) dot+=b.mat[i][k]*b.mat[j][k];
+        near(dot,i==j,.00005);
+    }
+    ShellEject still=*s;
+    memset(still.omega,0,sizeof(still.omega));
+    assert(shell_eject_sample(&still,201,&b));
+    near(b.mat[0][2],a.mat[0][2],.00001);
+    still.life=.6f;
+    assert(shell_eject_sample(&still,656,&b));
+    near(b.mat[0][2],.5*a.mat[0][2],.0001);
+    assert(shell_eject_sample(&still,700,&a)&&!shell_eject_sample(&still,701,&a));
+    for(unsigned i=1;i<=24;i++){shell_eject_request(&p,101+i);shell_eject_spawn(&p,m,101+i);}
+    for(int k=0;k<3;k++) {
+        unsigned signs=0;
+        for(int i=0;i<SHELL_EJECT_MAX;i++) {
+            float spin=p.items[i].omega[k];
+            assert(fabsf(spin)>4 && fabsf(spin)<15);
+            signs|=spin<0?1u:2u;
+        }
+        assert(signs==3u);
+    }
+    assert(p.next==1 && p.items[0].born==125);
+    p=(ShellEjectPool){0};
+    assert(!shell_eject_sample(p.items,126,&a)&&!p.pending);
+    shell_eject_request(&p,130);shell_eject_spawn(&p,m,300);
+    assert(!p.pending&&!p.next);
+    puts("PASS shell trajectory, spin, overflow, expiry and reset");
+}
+
 int main(void)
 {
+    test_shells();
     test_boss_precedence();
     test_lyt();
     test_evo_sound_bag();

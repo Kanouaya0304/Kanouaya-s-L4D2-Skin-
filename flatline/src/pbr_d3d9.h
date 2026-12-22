@@ -3,6 +3,93 @@
 #include "kmat_format.h"
 #include <stdbool.h>
 
+#include <math.h>
+#define SHELL_EJECT_MAX 24
+typedef struct { float mat[3][4], age_norm; } ShellEjectInstance;
+typedef struct {
+    uint64_t born;
+    float origin[3], velocity[3], basis[3][3], omega[3], life;
+} ShellEject;
+typedef struct {
+    ShellEject items[SHELL_EJECT_MAX];
+    unsigned next, pending, seed;
+    float player[3];
+    uint64_t requested;
+} ShellEjectPool;
+
+static inline float shell_eject_noise(unsigned *seed)
+{
+    *seed=*seed*1664525u+1013904223u;
+    return (*seed>>8)*(2.f/16777216.f)-1.f;
+}
+
+static inline void shell_eject_request(ShellEjectPool *p,uint64_t now)
+{
+    if(p->pending<SHELL_EJECT_MAX) ++p->pending;
+    ++p->seed;
+    p->requested=now;
+}
+
+static inline void shell_eject_spawn(ShellEjectPool *p,const float m[3][4],uint64_t now)
+{
+    if(now<p->requested) return;
+    if(now-p->requested>150) p->pending=0;
+    while(p->pending) {
+        unsigned seed=(p->seed- --p->pending)*2654435769u;
+        ShellEject *b=p->items+p->next;
+        p->next=(p->next+1)%SHELL_EJECT_MAX;
+        b->born=now;
+        b->life=.625f+.075f*shell_eject_noise(&seed);
+        float vx=90.f+10.f*shell_eject_noise(&seed);
+        // Hold pose: the original -50 crosses the reticle; -34 guarantees >6 ips right.
+        float vy=-14.5f-19.5f*shell_eject_noise(&seed);
+        static const float transform[3][3]={ // transpose(L4D2 shell) * Apex shell
+            {0.871649889f,-0.438311067f,-0.219321604f},
+            {-0.450211941f,-0.892913557f,-0.004801397f},
+            {-0.193739596f,0.102935057f,-0.975641418f}
+        };
+        for(int i=0;i<3;i++) {
+            float *a=b->basis[i];
+            for(int j=0;j<3;j++)
+                a[j]=m[i][0]*transform[0][j]+m[i][1]*transform[1][j]+m[i][2]*transform[2][j];
+            b->origin[i]=m[i][3]+.25f*a[0];
+            b->velocity[i]=vx*a[0]+vy*a[1]+p->player[i];
+            b->omega[i]=6.28318531f*(i==0?1.f:1.5f+.75f*shell_eject_noise(&seed));
+            if(shell_eject_noise(&seed)<0) b->omega[i]=-b->omega[i];
+        }
+    }
+}
+
+// Evaluate at absolute time so repeated submissions and skipped frames do not change spin.
+static inline bool shell_eject_sample(const ShellEject *b,uint64_t now,ShellEjectInstance *out)
+{
+    if(!b->life||now<b->born) return false;
+    float t=(now-b->born)*.001f;
+    if(t>=b->life) return false;
+    out->age_norm=t/b->life;
+    float u=(1-out->age_norm)/.15f;
+    float scale=u>=1?1:u*u*(3-2*u);
+    // Drag .01 at reference 30 Hz. Integrated exponential series, dt <= .21.
+    float d=.01f*30.f*t;
+    float h=.5f-d*(1.f/6-d*(1.f/24-d*(1.f/120-d*(1.f/720-d/5040))));
+    float travel=t*(1-d*h),fall=400.f*t*t*h;
+    const float *v=b->omega;
+    float speed=sqrtf(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
+    float half=.5f*t*speed,k=speed>1e-4f?sinf(half)/speed:0;
+    float x=k*v[0],y=k*v[1],z=k*v[2],w=cosf(half);
+    float r[3][3]={{1-2*(y*y+z*z),2*(x*y-w*z),2*(x*z+w*y)},
+                   {2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x)},
+                   {2*(x*z-w*y),2*(y*z+w*x),1-2*(x*x+y*y)}};
+    for(int i=0;i<3;i++) {
+        const float *a=b->basis[i];
+        for(int j=0;j<3;j++)
+            out->mat[i][j]=scale*(a[0]*r[0][j]+a[1]*r[1][j]+a[2]*r[2][j]);
+        out->mat[i][3]=b->origin[i]+travel*b->velocity[i]-(i==2?fall:0);
+    }
+    return true;
+}
+
+
 typedef struct {
     bool active, draw_iron_sight, world;
     uint8_t optic; // 0 = no additional frame, 1/2 = HCOG
@@ -14,6 +101,8 @@ typedef struct {
     bool has_ammo;
     int ammo_clip, ammo_max;
     uint32_t skin_variant; // 0 rt03, 1 rt01, 2 main, 3 rt02
+    uint8_t shell_count;
+    ShellEjectInstance shells[SHELL_EJECT_MAX];
 } PBRFrameSnapshot;
 
 static inline void pbr_set_emission(PBRFrameSnapshot *s, unsigned stage, float boost)

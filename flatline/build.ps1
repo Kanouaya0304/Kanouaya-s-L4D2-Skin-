@@ -1,7 +1,7 @@
 param(
     [string]$Zig = 'zig',
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = '0.35.53',
+    [string]$Version = '0.35.56',
     [switch]$TestsOnly
 )
 
@@ -48,7 +48,8 @@ try {
         'src/vfx_muzzle_assets.h',
         'src/ammo_display_assets.h',
         'src/vfx_vent_shell_mesh.h',
-        'src/vent_anim_data.h'
+        'src/vent_anim_data.h',
+        'src/shell_eject_assets.h'
     )
     $missing = $requiredGenerated | Where-Object { -not (Test-Path (Join-Path $PSScriptRoot $_)) }
     if ($missing.Count -gt 0) {
@@ -65,10 +66,10 @@ try {
     $vfx = @('src/vfx_sim.c', 'src/vfx_d3d9.c')
     $audio = @('src/flatline_gunfire_mixer.c', 'src/flatline_audio_wasapi.c')
 
-    & $Zig @flags -shared $pluginSrc @core @vfx @audio -o "$outDir/kanouaya_flatline.dll" -luser32
-    if ($LASTEXITCODE -ne 0) { throw 'kanouaya_flatline.dll build failed' }
+    & $Zig @flags -shared $pluginSrc @core @vfx @audio -o "$outDir/Kanouaya_Skin.dll" -luser32
+    if ($LASTEXITCODE -ne 0) { throw 'Kanouaya_Skin.dll build failed' }
 
-    Write-Host "PASS: built $outDir/kanouaya_flatline.dll"
+    Write-Host "PASS: built $outDir/Kanouaya_Skin.dll"
 } finally {
     Pop-Location
 }
