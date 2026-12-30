@@ -5,12 +5,13 @@ import re
 import struct
 import sys
 
+import os
 import pefile
 
 ROOT = Path(__file__).resolve().parent
 L4N_HEADER = Path(r"D:\steam\steamapps\common\Left 4 Dead 2\bin\neko\plugins\l4n_plugin.h")
 GAME = L4N_HEADER.parents[3]
-PROJECT = ROOT.parents[1] / "l4d2_apex_flatline_toptier"
+PROJECT = Path(os.environ.get("FLATLINE_REFERENCE", ROOT.parents[1] / "l4d2_apex_flatline_toptier"))
 
 
 def read_source(path):
@@ -154,6 +155,7 @@ def audit_retail(game):
     pointer("engine", 0x432248, 0x390324)
     slot("engine", 0x390324, 17, 0x1B00C0, "VModelInfoClient004::GetModelMaterialCount")
     slot("engine", 0x390324, 18, 0x1B00E0, "VModelInfoClient004::GetModelMaterials")
+    slot("engine", 0x390324, 2, 0x1B0490, "VModelInfoClient004::GetModelIndex")
     slot("engine", 0x390324, 30, 0x1B03B0, "VModelInfoClient004::GetStudiomodel")
     call("engine", 0x1B00CF, 0xEC880)
     require("engine", 0xEC88A, bytes.fromhex("8b8310010000 48 7407 33c0"))
@@ -521,7 +523,7 @@ def main():
            ("GetClientNetworkable", "GetClientEntity", "GetClientEntityFromHandle"), "icliententitylist.h")
     model = headers["ivmodelinfo.h"]
     report("MODEL", virtuals(model, "IVModelInfo") + virtuals(model, "IVModelInfoClient"),
-           ("GetModel", "GetModelName", "GetModelMaterialCount", "GetModelMaterials", "GetStudiomodel"), "ivmodelinfo.h")
+           ("GetModel", "GetModelIndex", "GetModelName", "GetModelMaterialCount", "GetModelMaterials", "GetStudiomodel"), "ivmodelinfo.h")
 
     # IAppSystem.h:40-49 declares these five slots, with no virtual destructor.
     app = [(method, line) for method, line in zip(("Connect", "Disconnect", "QueryInterface", "Init", "Shutdown"),

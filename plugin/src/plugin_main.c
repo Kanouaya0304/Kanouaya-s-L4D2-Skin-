@@ -138,6 +138,8 @@ typedef struct {
     GetClientModeFn get_client_mode;
     bool map_transitioning;
     void *active_ak47_vm, *active_arms_vm;
+    uint32_t active_weapon_handle;
+    int16_t active_model_index;
     _Atomic(void *) fast_vm_renderable, fast_arms_renderable;
     const char *active_arms_source;
     bool arms_lock_first_logged;
@@ -192,7 +194,8 @@ typedef struct {
     const void *model;
     const char *arms_source;
     void *viewmodel, *arms_vm, *active_weapon, *player;
-    uint32_t viewmodel_handle, arms_vm_handle;
+    uint32_t viewmodel_handle, arms_vm_handle, weapon_handle;
+    int16_t model_index;
     int local_index, weapon_index;
     int vm_seq, weapon_clip;
     float punch_angle[3];
@@ -1575,25 +1578,56 @@ static bool vm_overlay_has_active_seq(const void *vm, int seq_a, int seq_b)
 
 // Recheck the network class at sound dispatch: Uzi shares the reload samples
 // and can become active between OverrideView and EmitSound.
-static bool silenced_slot(int index)
+static bool weapon_slot(int index, bool r99)
 {
     PtrOfInt get = METHOD(PtrOfInt, plugin.entities, ENTS_GetClientNetworkable);
     void *net = index > 0 && get ? get(plugin.entities, index) : NULL;
     typedef const ClientClass *(SDK_THISCALL *GetClass)(void *);
     GetClass fn = METHOD(GetClass, net, NETWORKABLE_GetClientClass);
     const ClientClass *cls = fn ? fn(net) : NULL;
+    const char *expected = r99 ? "CSMG_Silenced" : "CRifle_AK47";
     return memory_access(cls,sizeof(*cls),false) &&
-        memory_access(cls->m_pNetworkName,sizeof("CSMG_Silenced"),false) &&
-        !strcmp(cls->m_pNetworkName,"CSMG_Silenced");
+        memory_access(cls->m_pNetworkName,strlen(expected)+1,false) &&
+        !strcmp(cls->m_pNetworkName,expected);
 }
 
-static bool r99_view(const void *model, const char *name, int weapon)
+// Signatures from the shipped v49 MDLs. Never infer a mounted replacement
+// from the slot, a loose pack, or a VPK filename. Read only fixed header fields.
+static bool flatline_model_match(const void *header, bool world)
 {
-    if (!name || _stricmp(basename_of(name),"v_silenced_smg.mdl") || !silenced_slot(weapon)) return false;
+    if (!memory_access(header, 240, false)) return false;
+    const unsigned char *h = header;
+    const char *name = world ? "w_models/weapons/w_rifle_ak47.mdl" : "v_models/v_rifle_ak47.mdl";
+    static const uint32_t fields[][3] = {
+        {0,0x54534449,0x54534449}, {4,49,49}, {8,2878524923u,4182231042u},
+        {76,345972,3452}, {156,86,1}, {160,664,664}, {188,47,1},
+        {204,14,8}, {224,4,4}, {232,5,3}, {236,325784,1588}
+    };
+    for (unsigned i=0; i<sizeof(fields)/sizeof(fields[0]); ++i)
+        if (memcmp(h+fields[i][0], &fields[i][1+world], 4)) return false;
+    return !memcmp(h+12,name,strlen(name)+1);
+}
+
+static bool owned_view(const void *model, bool r99)
+{
     typedef const void *(SDK_THISCALL *Studio)(void *, const void *);
     Studio studio = METHOD(Studio,plugin.models,MODEL_GetStudiomodel);
-    const void *hdr = studio ? studio(plugin.models,model) : NULL;
+    const void *hdr = studio && model ? studio(plugin.models,model) : NULL;
+    if (!r99) return flatline_model_match(hdr,false);
     return memory_access(hdr,R99_VM_HEADER_BYTES,false) && r99_model_match(hdr,false);
+}
+
+// Menus and late kill reports can arrive while a different slot is equipped.
+// Query the engine's winning precached model, not the files on disk.
+static bool mounted_view(bool r99)
+{
+    typedef int (SDK_THISCALL *Index)(void *, const char *);
+    typedef const void *(SDK_THISCALL *Model)(void *, int);
+    Index index = METHOD(Index,plugin.models,MODEL_GetModelIndex);
+    Model model = METHOD(Model,plugin.models,MODEL_GetModel);
+    const char *path = r99 ? "models/v_models/v_silenced_smg.mdl" : "models/v_models/v_rifle_ak47.mdl";
+    const int id = index && model ? index(plugin.models,path) : -1;
+    return id > 0 && owned_view(model(plugin.models,id),r99);
 }
 
 static GameContext game_context(void)
@@ -1638,6 +1672,7 @@ static GameContext game_context(void)
         }
     }
     if (read_netvar(player, plugin.net.active_weapon, &handle, sizeof(handle))) {
+        game.weapon_handle = handle;
         game.active_weapon = entity_from_handle(handle);
         if (game.active_weapon) game.weapon_index = (int)(handle & 0xfff);
     }
@@ -1665,10 +1700,13 @@ static GameContext game_context(void)
         index <= 0 || !get_model || !get_name)
         return game;
 
+    game.model_index = index;
     game.model = get_model(plugin.models, index);
     const char *name = game.model ? get_name(plugin.models, game.model) : NULL;
-    game.holding_ak47 = game.active_weapon && name && !_stricmp(basename_of(name), "v_rifle_ak47.mdl");
-    game.holding_r99 = game.active_weapon && r99_view(game.model,name,game.weapon_index);
+    game.holding_ak47 = game.active_weapon && name && !_stricmp(basename_of(name), "v_rifle_ak47.mdl") &&
+        weapon_slot(game.weapon_index,false) && owned_view(game.model,false);
+    game.holding_r99 = game.active_weapon && name && !_stricmp(basename_of(name), "v_silenced_smg.mdl") &&
+        weapon_slot(game.weapon_index,true) && owned_view(game.model,true);
     if (game.holding_r99) {
         InspectTrack dep_track = {0};
         game.vm_overlay_reload = vm_overlay_has_active_seq(game.viewmodel,R99_SEQ_RELOAD,R99_SEQ_RELOAD_LAYER) ||
@@ -2513,6 +2551,12 @@ static void SDK_THISCALL fire_event(void *self, void *event)
         goto done;
     }
 
+    // Validate before consuming feedback, queuing provisional points or crediting kills.
+    if (!(kill_for_r99 ? game.holding_r99 : game.holding_ak47) &&
+        (weapon_slot(game.weapon_index,kill_for_r99) || !mounted_view(kill_for_r99))) {
+        result = "unowned_model";
+        goto report;
+    }
     EvoState *target_evo = kill_for_r99 ? &r99_evo_rt.evo : &plugin.evo;
     EvoWaiting *target_wait = kill_for_r99 ? &r99_evo_rt.waiting_si : &waiting_si;
     before = target_evo->score;
@@ -2782,13 +2826,28 @@ static bool recoil_pitch_edge(float pitch, bool air)
            pitch < plugin.last_raw_punch[0] - 0.65f;
 }
 
+// The engine reuses a viewmodel entity across weapon changes. Reject a stale
+// frame snapshot before touching poses, recoil, hands or draw state.
+static bool frame_owner_current(void)
+{
+    uint32_t handle;
+    int16_t index;
+    return plugin.active_ak47_vm && plugin.ads_player && !plugin.map_transitioning &&
+        read_netvar(plugin.ads_player,plugin.net.active_weapon,&handle,sizeof(handle)) &&
+        handle==plugin.active_weapon_handle &&
+        read_netvar(plugin.ads_player,plugin.net.viewmodel,&handle,sizeof(handle)) &&
+        handle==plugin.active_vm_handle &&
+        read_netvar(plugin.active_ak47_vm,plugin.net.model_index,&index,sizeof(index)) &&
+        index==plugin.active_model_index;
+}
+
 static void SDK_THISCALL hook_calc_viewmodel_view(void *self, void *owner, const float eye_pos[3],
                                                  const float eye_ang[3])
 {
     lock_plugin();
-    if (self == plugin.active_ak47_vm)
-        enforce_ads_sequence(self);
-    if (self && self == plugin.active_ak47_vm && !plugin.map_transitioning && !active_r99)
+    const bool ours = self == plugin.active_ak47_vm && frame_owner_current();
+    if (ours) enforce_ads_sequence(self);
+    if (ours && !active_r99)
         write_evo_model(self);
     VtableEntry *table = vtable_of(self);
     CalcViewModelViewFn original = NULL;
@@ -2806,8 +2865,8 @@ static void SDK_THISCALL hook_calc_viewmodel_view(void *self, void *owner, const
     }
     AdsState ads = plugin.ads;
     const AdsLocoState loco_snap = loco_rt.state;
-    const bool adjust = self == plugin.active_ak47_vm && ads.eased > 0.0001f;
-    const bool hip_pose = self == plugin.active_ak47_vm && !adjust;
+    const bool adjust = ours && ads.eased > 0.0001f;
+    const bool hip_pose = ours && !adjust;
     const bool hip_jolt = hip_pose && !plugin.hipfire_suppress_jolt;
     bool has_punch = plugin.has_last_raw_punch;
     float raw_punch[3];
@@ -2932,7 +2991,7 @@ static const float *SDK_THISCALL hook_player_get_punch_angle(void *self)
     const uintptr_t base = (uintptr_t)plugin.client_module;
     const bool laser = base && ret_addr >= base + CLIENT_GET_FINAL_AIM_START_RVA &&
         ret_addr < base + CLIENT_GET_FINAL_AIM_END_RVA && self == plugin.ads_player &&
-        plugin.ads_weapon && plugin.active_ak47_vm;
+        plugin.ads_weapon && frame_owner_current();
     AdsState ads_snap;
     if (laser)
         ads_snap = plugin.ads;
@@ -2950,7 +3009,7 @@ static void SDK_THISCALL hook_format_viewmodel_attachment(void *self, int index,
     VtableEntry *table = *(VtableEntry **)self;
     const VtableHook *hook = find_hook(plugin.format_hooks, &table[PVM_FormatViewModelAttachment]);
     FormatAttachFn original = hook ? (FormatAttachFn)hook->original : NULL;
-    if (self == plugin.active_ak47_vm && !in_internal_attach_query && mat && plugin.camera_valid) {
+    if (self == plugin.active_ak47_vm && !in_internal_attach_query && mat && plugin.camera_valid && frame_owner_current()) {
         const RenderAttachments *cache = &plugin.rendered;
         const AdsBoneCorrection *corr = &plugin.ads_bone_corr;
         const float w = plugin.ads.eased;
@@ -3343,7 +3402,17 @@ static bool route_r99_action(void *self, bool local, const GameContext *game, in
     return true;
 }
 
-static void SDK_THISCALL hook_EmitSound(void *self, void *filter, int ent, int channel,
+// A switch can precede the next frame tick. Never suppress a native sample
+// on the strength of the previous owner's draw heartbeat or dedup window.
+static bool live_audio_owner(bool r99, const void *owner)
+{
+    if (!owner || plugin.map_transitioning) return false;
+    const GameContext g = game_context();
+    return !g.dead && !g.incap && g.active_weapon == owner &&
+           (r99 ? g.holding_r99 : g.holding_ak47);
+}
+
+static void dispatch_sample(bool (*owns)(bool,const void *), void *self, void *filter, int ent, int channel,
     const char *sample, float volume, int level, int flags, int pitch, const void *origin,
     const void *direction, void *origins, int update, float time, int speaker)
 {
@@ -3372,17 +3441,17 @@ static void SDK_THISCALL hook_EmitSound(void *self, void *filter, int ent, int c
     unsigned action = valid ? action_sample(path) : 0;
     if (action && !(flags & (1 | 2 | 4 | 32)) && isfinite(volume) && volume > 0) {
         lock_plugin();
-        const bool handled = !active_r99 && route_action(self, filter, ent, action, volume);
+        const bool handled = !active_r99 && owns(false,deploy.held) && route_action(self, filter, ent, action, volume);
         unlock_plugin();
         if (handled) return;
     } else if (valid && inspect_sample(path)) {
         if (flags & 4) {
             lock_plugin();
-            if (!audio_rt.local_r99) stop_inspect_if_playing();
+            if (audio_rt.local_active_ak47 && owns(false,audio_rt.weapon)) stop_inspect_if_playing();
             unlock_plugin();
         } else if (!(flags & (1 | 2 | 4 | 32)) && isfinite(volume) && volume > 0) {
             lock_plugin();
-            bool handled = replace_inspect(self, filter, ent, volume);
+            bool handled = audio_rt.local_active_ak47 && owns(false,audio_rt.weapon) && replace_inspect(self, filter, ent, volume);
             unlock_plugin();
             if (handled) return;
         }
@@ -3392,7 +3461,7 @@ static void SDK_THISCALL hook_EmitSound(void *self, void *filter, int ent, int c
             atomic_fetch_add(&audio_rt.ctrl_filtered, 1);
         } else {
             lock_plugin();
-            bool handled = replace_r99_shot(self, filter, ent, time);
+            bool handled = audio_rt.local_r99 && owns(true,audio_rt.weapon) && replace_r99_shot(self, filter, ent, time);
             unlock_plugin();
             if (handled) return;
         }
@@ -3402,13 +3471,21 @@ static void SDK_THISCALL hook_EmitSound(void *self, void *filter, int ent, int c
             atomic_fetch_add(&audio_rt.ctrl_filtered, 1);
         } else {
             lock_plugin();
-            bool handled = replace_shot(self, filter, ent, time);
+            bool handled = audio_rt.local_active_ak47 && owns(false,audio_rt.weapon) && replace_shot(self, filter, ent, time);
             unlock_plugin();
             if (handled) return;
         }
     }
     original(self, filter, ent, channel, sample, volume, level, flags, pitch,
              origin, direction, origins, update, time, speaker);
+}
+
+static void SDK_THISCALL hook_EmitSound(void *self, void *filter, int ent, int channel,
+    const char *sample, float volume, int level, int flags, int pitch, const void *origin,
+    const void *direction, void *origins, int update, float time, int speaker)
+{
+    dispatch_sample(live_audio_owner,self,filter,ent,channel,sample,volume,level,flags,pitch,
+                    origin,direction,origins,update,time,speaker);
 }
 
 /* Only the frame callback writes logs. Routing totals are per burst;
@@ -3830,6 +3907,8 @@ static void tick_frame(void *view_setup)
     if (!active_r99) track_pbr_ammo(plugin.ads_weapon, game.weapon_clip);
     plugin.active_model = plugin.active_ak47_vm ? game.model : NULL;
     plugin.active_vm_handle = game.viewmodel_handle;
+    plugin.active_weapon_handle = game.weapon_handle;
+    plugin.active_model_index = game.model_index;
     if (!active_r99 && plugin.evo_core_model != plugin.active_model)
         cached_evo_core_attachment();
     // These are only rejection hints. A candidate is revalidated under lock.
@@ -3889,7 +3968,7 @@ static void tick_frame(void *view_setup)
     const bool clip_shot = active && !in_reload_state && recoil_clip_edge(game.active_weapon, game.weapon_clip);
     if (game.player && !plugin.map_transitioning) {
         EvoWaiting *wq = active_r99 ? &r99_evo_rt.waiting_si : &waiting_si;
-        if (wq->count) {
+        if (wq->count && (supported || mounted_view(active_r99))) {
             EvoUnverified ready;
             uint64_t now = GetTickCount64();
             while (evo_due_special(wq, now, &ready)) {
@@ -3916,7 +3995,7 @@ static void tick_frame(void *view_setup)
         recoil_pitch_edge(raw_pitch, !player_on_ground || plugin.ads.airborne_recoil_timer > 0.0f);
     const bool inspecting = tick_inspect(&game, active, clip_shot, punch_shot, in_reload_state, GetTickCount64());
     plugin.r99_rapid_animation = active_r99 && (in_reload_state || inspecting || game.vm_overlay_melee || melee_sequence(game.vm_seq));
-    if (!active_r99 && game.local_index > 0) {
+    if (game.holding_ak47 && game.local_index > 0) {
         prepare_sounds();
         prepare_flatline_materials();
     }
@@ -4101,7 +4180,7 @@ static void tick_frame(void *view_setup)
     update_ads_cvars(active && plugin.ads.eased > 0.0001f, inspecting);
     if (active && !shoulder)
         enforce_ads_sequence(game.viewmodel);
-    if (edges.optic_switched) {
+    if (active && edges.optic_switched) {
         if (active_r99 && cfg->optic == 2 && !r99_pbr_has_cro()) cfg->optic = 0;
         save_config();
         play_optic_sound(cfg->optic);
@@ -4679,7 +4758,7 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
     void *const vm = plugin.active_ak47_vm;
     const void *model = plugin.active_model;
     void *const arms = state_rend == entity_renderable(plugin.active_arms_vm) ? plugin.active_arms_vm : NULL;
-    if (!vm || !model || !is_viewmodel_draw(state, info, arms ? arms : vm, arms ? NULL : model)) {
+    if (!vm || !model || !frame_owner_current() || !is_viewmodel_draw(state, info, arms ? arms : vm, arms ? NULL : model)) {
         unlock_plugin();
         original(self, state, info, bones);
         return;
@@ -5383,17 +5462,10 @@ static bool flatline_world_draw(const void *state, const void *info, FlatlineDra
     if (!state || !info) return false;
     const unsigned char *hdr;
     memcpy(&hdr, (const char *)state + DME_STATE_STUDIOHDR_OFFSET, sizeof(hdr));
-    // Same stock name is used by every replacement. Match this exact four-family MDL.
-    static const unsigned char identity[] = {
-        'I','D','S','T',49,0,0,0,0x02,0xc8,0x47,0xf9
-    };
-    if (!hdr || memcmp(hdr, identity, sizeof(identity)) ||
-        memcmp(hdr+12, "w_models/weapons/w_rifle_ak47.mdl", sizeof("w_models/weapons/w_rifle_ak47.mdl")))
-        return false;
-    int families;
-    memcpy(&families, hdr+224, sizeof(families));
+    // Fast reject before the memory probe on unrelated draws.
+    if (!hdr || memcmp(hdr+8,"\x02\xc8\x47\xf9",4) || !flatline_model_match(hdr,true)) return false;
     const unsigned skin = atomic_load_explicit(&world_skin, memory_order_relaxed);
-    if (families != PBR_SKINS || skin >= PBR_SKINS) return false;
+    if (skin >= PBR_SKINS) return false;
     memcpy(out, info, sizeof(*out));
     out->skin = (int)skin;
     return true;
@@ -6236,7 +6308,9 @@ static const char *__cdecl hud_action(void *data)
     lock_plugin();
     try_init_runtime(false);
     const bool prev = ads_select_r99((value & R99_MENU_FLAG) != 0);
-    const char *menu = slot_action(value & ~((uintptr_t)R99_MENU_FLAG));
+    const uintptr_t action = value & ~((uintptr_t)R99_MENU_FLAG);
+    const char *menu = (action == MENU_ROOT || mounted_view(ads_is_r99()))
+        ? slot_action(action) : make_menu(MENU_ROOT,true,NULL);
     ads_select_r99(prev);
     unlock_plugin();
     return menu;
@@ -6625,8 +6699,8 @@ static const char *make_menu(HudMenu page, bool refresh, const char *notice)
     bool ok = false;
     switch (page) {
     case MENU_ROOT:
-        ok = menu_action(&used, MENU_FLATLINE, "%s", flatline_title) &&
-             menu_action(&used, R99_MENU_FLAG | MENU_FLATLINE, "%s", r99_title);
+        ok = (!mounted_view(false) || menu_action(&used, MENU_FLATLINE, "%s", flatline_title)) &&
+             (!mounted_view(true) || menu_action(&used, R99_MENU_FLAG | MENU_FLATLINE, "%s", r99_title));
         break;
     case MENU_FLATLINE:
         ok = menu_action(&used, MENU_APPEARANCE, "外观") &&

@@ -10,7 +10,7 @@ Left 4 Dead 2 原创武器模组与 Left4Neko (L4N) 插件皮肤发布仓库（�
 
 | 模块 | 替换武器 / 用途 | 最新版本 | 前置依赖 | 源码 | 下载 |
 | --- | --- | --- | --- | --- | --- |
-| **[Kanouaya] Apex 进化皮肤特效平台** | 共享插件 + PBR / WASAPI 资源 | `v1.0.0` | Left4Neko (L4N) | [`plugin/`](./plugin) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.0.0) |
+| **[Kanouaya] Apex 进化皮肤特效平台** | 共享插件 + PBR / WASAPI 资源 | `v1.0.1` | Left4Neko (L4N) | [`plugin/`](./plugin) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.0.1) |
 | **[Kanouaya] Apex 平行步枪 · 最高段位** | AK-47 本体 VPK | `v1.0.0` | 可独立运行；全特效需特效平台 | [`plugin/`](./plugin) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v1.0.0) |
 | **[Kanouaya] Apex R-99 · 派对终结者 / 击杀快乐** | 消音冲锋枪本体 VPK | `v1.0.0` | 可独立运行；全特效需特效平台 | [`plugin/`](./plugin) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/r99-v1.0.0) |
 
@@ -20,7 +20,7 @@ Left 4 Dead 2 原创武器模组与 Left4Neko (L4N) 插件皮肤发布仓库（�
 
 1. **退出游戏**，在 Steam 库中右键 **Left 4 Dead 2 → 管理 → 浏览本地文件**，打开游戏根目录（与 `left4dead2.exe` 同级）。
 2. **安装共享特效平台（所有 Apex 进化皮肤共用这 1 份）**：
-   - 从 [`platform-v1.0.0`](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.0.0) 下载 `Kanouaya_Apex_Skin_Platform_v1.0.0.zip` 并解压；
+   - 从 [`platform-v1.0.1`](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.0.1) 下载 `Kanouaya_Apex_Skin_Platform_v1.0.1.zip` 并解压；
    - 将解压出的 `bin` 文件夹拖入游戏根目录合并覆盖（**不要拖进子目录 `left4dead2/` 里面**）。
 3. **安装想要的武器本体 VPK（可单装，也可全装）**：
    - 从 [`flatline-v1.0.0`](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v1.0.0) 下载 `kanouaya_flatline_toptier.vpk`，和/或从 [`r99-v1.0.0`](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/r99-v1.0.0) 下载 `kanouaya_r99_partystarter.vpk`；

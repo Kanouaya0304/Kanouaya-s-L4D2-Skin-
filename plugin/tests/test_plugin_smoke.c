@@ -159,7 +159,7 @@ static Slot client_slots[CLIENT016_HudProcessInput + 1], mode_slots[CLIENTMODE_O
 static Slot vm_slots[PVM_CalcViewModelView + 1], second_vm_slots[PVM_CalcViewModelView + 1];
 static Slot renderable_slots[RENDERABLE_GetAttachmentMatrix + 1], base_slots[PLAYER_GetPunchAngle + 1];
 static Slot entity_slots[ENTS_GetClientEntityFromHandle + 1], event_manager_slots[EVENTS_RemoveListener + 1];
-static Slot event_slots[EVENT_GetString + 1], model_slots[MODEL_GetModelMaterials + 1];
+static Slot event_slots[EVENT_GetString + 1], model_slots[MODEL_GetStudiomodel + 1];
 static Slot sound_slots[SOUND_EmitAmbientSound + 1], material_slots[MAT_FindVar + 1];
 static Slot var_slots[MATVAR_SetVecValue_3 + 1], matsys_slots[MATSYS080_GetRenderContext + 1];
 static Slot draw_slots[MODELRENDER_DrawModelExecute + 1], ctx_slots[MATCTX_GetToneMappingScaleLinear + 1];
@@ -370,16 +370,53 @@ static void select_viewmodel(ViewModel *viewmodel)
     player.vm_handle = viewmodel == &vm ? VM_HANDLE : SECOND_VM_HANDLE;
 }
 
-static const int ak_model = 1, other_model = 2;
+static const int ak_model = 1, other_model = 2, smg_model = 3;
+static unsigned char ak_header[240], smg_header[205780];
+static bool missing_ak, missing_smg;
+static void put_field(unsigned char *hdr, unsigned offset, unsigned value)
+{
+    memcpy(hdr+offset,&value,4);
+}
+static void init_models(void)
+{
+    static const unsigned fields[][3] = {
+        {0,0x54534449,0x54534449},{4,49,49},{8,2878524923u,711419453u},
+        {76,345972,222996},{156,86,92},{160,664,664},{188,47,38},
+        {204,14,3},{224,4,1},{232,5,3},{236,325784,205204}
+    };
+    for (size_t i=0;i<sizeof(fields)/sizeof(fields[0]);++i) {
+        put_field(ak_header,fields[i][0],fields[i][1]);
+        put_field(smg_header,fields[i][0],fields[i][2]);
+    }
+    strcpy((char*)ak_header+12,"v_models/v_rifle_ak47.mdl");
+    strcpy((char*)smg_header+12,"v_models/v_silenced_smg.mdl");
+    const unsigned verts[]={8864,834,1639,1876};
+    for(unsigned i=0;i<4;++i) put_field(smg_header,205252+i*148+80,verts[i]);
+}
+static int SDK_THISCALL model_index(void *self,const char *path)
+{
+    assert(self==&models);
+    if (!strcmp(path,"models/v_models/v_rifle_ak47.mdl")) return 1;
+    if (!strcmp(path,"models/v_models/v_silenced_smg.mdl")) return 3;
+    return -1;
+}
+static const void *SDK_THISCALL studio_model(void *self,const void *model)
+{
+    assert(self==&models);
+    if(model==&ak_model && !missing_ak) return ak_header;
+    if(model==&smg_model && !missing_smg) return smg_header;
+    return NULL;
+}
 static const void *SDK_THISCALL get_model(void *self, int id)
 {
     assert(self == &models);
-    return id == 1 ? &ak_model : id == 2 ? &other_model : NULL;
+    return id == 1 ? &ak_model : id == 2 ? &other_model : id == 3 ? &smg_model : NULL;
 }
 
 static const char *SDK_THISCALL model_name(void *self, const void *model)
 {
     assert(self == &models);
+    if (model==&smg_model) return "models/v_models/v_silenced_smg.mdl";
     return model == &ak_model ? "models/v_models/v_rifle_ak47.mdl" : "models/v_models/v_pistol.mdl";
 }
 
@@ -772,7 +809,19 @@ static RecvProp weapon_props[] = {
     PROP("m_bInReload", SDK_DPT_INT, Weapon, reload), PROP("m_iClip1", SDK_DPT_INT, Weapon, clip)
 };
 static RecvTable weapon_table = TABLE("DT_TerrorWeapon", weapon_props);
-static ClientClass weapon_class = {.m_pRecvTable = &weapon_table};
+static ClientClass weapon_class = {.m_pRecvTable = &weapon_table, .m_pNetworkName="CRifle_AK47"};
+static Slot weapon_net_slots[3];
+static Object weapon_net = {weapon_net_slots};
+static const ClientClass *SDK_THISCALL weapon_class_of(void *self)
+{
+    assert(self==&weapon_net);
+    return &weapon_class;
+}
+static void *SDK_THISCALL weapon_network(void *self,int index)
+{
+    assert(self==&entities);
+    return index==WEAPON_HANDLE && current_vm->model!=2 ? &weapon_net : NULL;
+}
 static ClientClass vm_class = {.m_pRecvTable = &vm_table, .m_pNext = &weapon_class};
 static ClientClass player_class = {.m_pRecvTable = &player_table, .m_pNext = &vm_class};
 
@@ -807,6 +856,7 @@ static const ClientClass *SDK_THISCALL lyt_class_of(void *self)
 static void *SDK_THISCALL lyt_network(void *self, int index)
 {
     assert(self == &entities);
+    if (index==WEAPON_HANDLE) return weapon_network(self,index);
     // These are retired NPC slots: even a diagnostic lookup is a failure.
     assert(index != 901 && index != 902 && index != 903);
     if (index == 1) return &first_net;
@@ -1015,6 +1065,11 @@ static void install_fixtures(void)
     INSTALL(event_slots, EVENT_GetBool, event_bool);
     INSTALL(event_slots, EVENT_GetInt, event_int);
     INSTALL(event_slots, EVENT_GetString, event_string);
+    init_models();
+    INSTALL(weapon_net_slots, NETWORKABLE_GetClientClass, weapon_class_of);
+    INSTALL(entity_slots, ENTS_GetClientNetworkable, weapon_network);
+    INSTALL(model_slots, MODEL_GetModelIndex, model_index);
+    INSTALL(model_slots, MODEL_GetStudiomodel, studio_model);
     INSTALL(model_slots, MODEL_GetModel, get_model);
     INSTALL(model_slots, MODEL_GetModelName, model_name);
     INSTALL(matsys_slots, MATSYS080_FindMaterial, find_material);
@@ -1308,7 +1363,8 @@ static void test_bind_and_evo(void)
     METHOD(Launch, instance, L4N_OnGameLaunch)(instance);
     assert(!game_listener && mode_slots[CLIENTMODE_OverrideView] == (Slot)original_override);
     assert(!strcmp(menu(true), "Kanouaya的皮肤"));
-    check_evo_page(open_evo(), true, 0, 0, 0, false, NULL);
+    const char *empty = menu(false);
+    assert(empty && !strstr(empty,root_labels[0]) && !strstr(empty,root_labels[1]));
 
     engine_factory_ready = true;
     module_loaded("engine.dll");
@@ -1337,6 +1393,29 @@ static void test_bind_and_evo(void)
     assert(vm_slots[PVM_CalcViewModelView] == preexisting_calc);
     for (unsigned i = 0; i < sizeof(vm.pose) / sizeof(*vm.pose); ++i)
         vm.pose[i] = -1.0f;
+    check_evo_page(open_evo(), true, 0, 0, 0, false, NULL);
+    HudItem owned_root[2];
+    check_hud_page(menu(false),"Kanouaya的皮肤",false,root_labels,2,owned_root);
+    missing_ak=true;
+    const char *only_smg=menu(false);
+    assert(!strstr(only_smg,root_labels[0]) && strstr(only_smg,root_labels[1]));
+    assert(!strstr(click(owned_root[0]),"换色"));
+    missing_smg=true;
+    empty=menu(false);
+    assert(!strstr(empty,root_labels[0]) && !strstr(empty,root_labels[1]));
+    missing_ak=false;
+    const char *only_ak=menu(false);
+    assert(strstr(only_ak,root_labels[0]) && !strstr(only_ak,root_labels[1]));
+    missing_smg=false;
+    ak_header[8]^=1; smg_header[8]^=1;
+    empty=menu(false);
+    assert(!strstr(empty,root_labels[0]) && !strstr(empty,root_labels[1]));
+    assert(vm_slots[PVM_CalcViewModelView]==preexisting_calc);
+    emit_event((GameEvent){.name="infected_death",.attacker=LOCAL_USER,.weapon_id=26,.victim=822});
+    emit_event((GameEvent){.name="infected_death",.attacker=LOCAL_USER,.weapon_id=7,.victim=823});
+    init_models();
+    assert_score(0,0,0);
+    puts("PASS ownership: HUD both/single/none, stale action, foreign checksum, no ADS or progression");
     const unsigned calls_before = override_calls, counters_before = counter_calls;
     reenter_override = true;
     near(frame(20), 90, 1e-6);
@@ -2566,22 +2645,24 @@ static void test_ads_hooks(void)
     PLAY(1,wav,0);
     recipient=1;
     assert(deploy_plays==4);
-    vm.model = 2;
+    ak_header[8]^=1; // same slot and pointer, different loaded replacement
+    PLAY(1,wav,0); // stale deploy state before the next frame
+    assert(deploy_plays==5);
     frame(20);
     assert_cvars(2, 1, 3);
     PLAY(1,wav,0);
-    assert(deploy_plays==5);
-    vm.model = 1;
+    assert(deploy_plays==6);
+    ak_header[8]^=1;
     frame(80);
     assert_cvars(0, 0, 0);
     PLAY(WEAPON_HANDLE,wav,0);
     clock_ms += 310;
     PLAY(1,wav,0);
     PLAY(-1,"AK47.Deploy",0);
-    assert(deploy_plays==6);
+    assert(deploy_plays==7);
     clock_ms += 790;
     PLAY(1,wav,0);
-    assert(deploy_plays==7);
+    assert(deploy_plays==8);
 #undef PLAY
     puts("PASS deploy duplicate suppression, remote/control/nonlocal passthrough, re-equip and expiry");
     emit_event((GameEvent){.name = "map_transition"});
@@ -3379,11 +3460,15 @@ int main(int argc, char **argv)
     dll = load_plugin();
     METHOD(Launch, instance, L4N_OnGameLaunch)(instance);
     HudItem flatline[5];
+    connected=false; // Inspect persisted settings before entering the next map.
+    const char *unbound=menu(false);
+    assert(unbound && !strstr(unbound,root_labels[0]) && !strstr(unbound,root_labels[1]));
+    module_loaded("engine");
+    module_loaded("client");
     open_flatline(flatline);
     const char *settings = click(flatline[0]);
     assert(strstr(settings,"换色：过热") && strstr(settings,"随机换色：开"));
-    module_loaded("engine");
-    module_loaded("client");
+    connected=true;
     assert(mode_slots[CLIENTMODE_OverrideView] == (Slot)original_override);
     fake_client_engine = &engine;
     emit_event((GameEvent){.name = "round_start"});

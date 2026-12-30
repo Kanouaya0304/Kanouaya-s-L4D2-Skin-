@@ -327,9 +327,17 @@ static void SDK_THISCALL native_audio(void *self, void *filter, int ent, int cha
     ++forwarded;
 }
 
+// Model resolution is exercised separately by the DLL fixture. Inject only
+// the host ownership decision while exercising the real dispatch and mixer.
+static bool owned_audio = true;
+static bool test_owner(bool r99, const void *owner)
+{
+    (void)r99; (void)owner;
+    return owned_audio;
+}
 static void emit_test(int ent, const char *s)
 {
-    hook_EmitSound(plugin.sound,&local_filter,ent,1,s,1,80,0,100,NULL,NULL,NULL,1,0,-1);
+    dispatch_sample(test_owner,plugin.sound,&local_filter,ent,1,s,1,80,0,100,NULL,NULL,NULL,1,0,-1);
 }
 
 static HANDLE contender_started;
@@ -360,6 +368,23 @@ static void test_routing(void)
     GameContext g={.active_weapon=&obj,.weapon_clip=6,.local_index=1,.weapon_index=202};
     sync_audio(&g,true,false,true,false);
     CHECK(fabsf(fl_test_gain()-1.65f)<1e-5f);
+    // Same slot changed between frame tick and dispatch. Even stale dedup
+    // and action ownership must not swallow a single native sound.
+    owned_audio=false;
+    sync_deploy(&g,true,0);
+    audio_rt.last_shot=GetTickCount64();
+    emit_test(1,samples[0]);
+    emit_test(1,"AK47.ClipOut");
+    emit_test(1,"KanouFlatline.Inspect");
+    audio_rt.local_r99=true;
+    emit_test(1,"weapons/smg_silenced/gunfire/smg_fire_1.wav");
+    CHECK(forwarded==4 && !audio_rt.dedup_swallowed && !audio_rt.indep);
+    forwarded=0;
+    audio_rt.local_r99=false;
+    audio_rt.last_shot=0;
+    sync_deploy(&g,false,0);
+    owned_audio=true;
+    puts("PASS foreign switch: four native calls, zero replacement, zero dedup");
     emit_test(1,samples[0]); /* not drawn in first person */
     audio_rt.last_drawn_ms=GetTickCount64();
     emit_test(2,samples[1]);
@@ -374,7 +399,7 @@ static void test_routing(void)
     for (unsigned i=0;i<8;++i) {
         expected_flags=flags[i];
         expected_volume=vols[i];
-        hook_EmitSound(plugin.sound,&local_filter,1,1,samples[0],vols[i],80,flags[i],100,NULL,NULL,NULL,1,0,-1);
+        dispatch_sample(test_owner,plugin.sound,&local_filter,1,1,samples[0],vols[i],80,flags[i],100,NULL,NULL,NULL,1,0,-1);
     }
     CHECK(forwarded==12 && audio_rt.ctrl_filtered==8 && !audio_rt.last_shot);
     expected_flags=0;
@@ -416,7 +441,7 @@ static void test_routing(void)
         QueryPerformanceCounter(&start);
         int64_t prev=start.QuadPart-audio_rt.qpc_freq*intervals[i]/1000;
         audio_rt.last_shot_qpc=prev;
-        hook_EmitSound(plugin.sound,&local_filter,1,1,samples[0],1,80,0,100,NULL,NULL,NULL,1,i ? .25f : -.5f,-1);
+        dispatch_sample(test_owner,plugin.sound,&local_filter,1,1,samples[0],1,80,0,100,NULL,NULL,NULL,1,i ? .25f : -.5f,-1);
         CHECK(audio_rt.dt_count==i+1 && audio_rt.nz_soundtime==i+1 && audio_rt.max_soundtime==.5f);
         CHECK(audio_rt.dt_ms[i]==(audio_rt.last_shot_qpc-prev)*1000/audio_rt.qpc_freq);
         CHECK(fl_test_pop(&value) && !fl_test_pop(&value) && forwarded==15);
@@ -897,7 +922,7 @@ static void test_inspect_routing(const FlAudioPack *pack) {
         CHECK(m.inspect_active && out[0]!=0);
     }
     expected_flags=4;
-    hook_EmitSound(plugin.sound,&local_filter,51,1,sample,1,80,4,100,NULL,NULL,NULL,1,0,-1);
+    dispatch_sample(test_owner,plugin.sound,&local_filter,51,1,sample,1,80,4,100,NULL,NULL,NULL,1,0,-1);
     expected_flags=0;
     CHECK(forwarded==7 && !audio_rt.inspect_playing);
     fl_test_mix(&m,out,1,1);
@@ -1328,7 +1353,56 @@ static void test_world_array(void)
     puts("PASS R99 DrawModelArray slot 44: world submit, pass filters, mixed runs, restore and chain");
 }
 
+static void check_model_file(const char *path, bool r99, bool world, bool expected)
+{
+    FILE *f=fopen(path,"rb");
+    CHECK(f && !fseek(f,0,SEEK_END));
+    long len=ftell(f);
+    CHECK(len>=240 && !fseek(f,0,SEEK_SET));
+    unsigned char *h=malloc(len);
+    CHECK(h && fread(h,1,len,f)==(size_t)len);
+    fclose(f);
+    const long need=world?R99_WORLD_HEADER_BYTES:R99_VM_HEADER_BYTES;
+    CHECK(flatline_model_match(h,world)==(!r99 && expected));
+    CHECK((len>=need && r99_model_match(h,world))==(r99 && expected));
+    h[8]^=1;
+    CHECK(!flatline_model_match(h,world) && !(len>=need && r99_model_match(h,world)));
+    free(h);
+}
+static int SDK_THISCALL audio_model_index(void *self,const char *name)
+{
+    (void)self;
+    return !strcmp(name,"models/v_models/v_rifle_ak47.mdl") ? 1 : -1;
+}
+static const void *SDK_THISCALL audio_model(void *self,int index)
+{
+    return index==1 ? self : NULL;
+}
+static const void *SDK_THISCALL audio_studio(void *self,const void *model)
+{
+    CHECK(self==model);
+    static const uint32_t header[60] = {
+        [0]=0x54534449,[1]=49,[2]=2878524923u,[19]=345972,[39]=86,[40]=664,
+        [47]=47,[51]=14,[56]=4,[58]=5,[59]=325784
+    };
+    static unsigned char bytes[sizeof(header)];
+    memcpy(bytes,header,sizeof(header));
+    strcpy((char*)bytes+12,"v_models/v_rifle_ak47.mdl");
+    return bytes;
+}
 int main(int argc, char **argv) {
+    static VtableEntry models[MODEL_GetStudiomodel+1]={
+        [MODEL_GetModelIndex]=(VtableEntry)audio_model_index,
+        [MODEL_GetModel]=(VtableEntry)audio_model,
+        [MODEL_GetStudiomodel]=(VtableEntry)audio_studio
+    };
+    static VtableEntry *model_table=models;
+    plugin.models=&model_table;
+    if (argc==10 && !strcmp(argv[1],"--models")) {
+        for (int i=0;i<8;++i) check_model_file(argv[i+2],(i&2)!=0,(i&1)!=0,i<4);
+        puts("PASS packed models: 4 owned, 4 vanilla, same-path checksum mutations rejected");
+        return 0;
+    }
     test_log_limit();
     test_routing();
     test_queue();

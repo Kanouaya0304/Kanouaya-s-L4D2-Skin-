@@ -44,6 +44,7 @@ enum {
     ENTS_GetClientEntityFromHandle = 4,  // icliententitylist.h:39
     MODEL_GetStudiomodel = 30, // ivmodelinfo.h:101
     MODEL_GetModel = 1,  // ivmodelinfo.h:62
+    MODEL_GetModelIndex = 2,  // ivmodelinfo.h:64
     MODEL_GetModelName = 3,  // ivmodelinfo.h:67
     MODEL_GetModelMaterialCount = 17,  // ivmodelinfo.h:81
     MODEL_GetModelMaterials = 18,  // ivmodelinfo.h:82
