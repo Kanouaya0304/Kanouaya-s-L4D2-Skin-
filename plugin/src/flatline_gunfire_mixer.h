@@ -32,7 +32,17 @@ typedef enum {
     FL_CLIP_KNOCKDOWN_2 = 27, FL_CLIP_KNOCKDOWN_3 = 28,
     FL_CLIP_KNOCKDOWN_FIRST = FL_CLIP_KNOCKDOWN_0, FL_CLIP_KNOCKDOWN_COUNT = 4,
     FL_DEPLOY = 29, FL_OUT, FL_IN, FL_LOCK, FL_CHARGE, FL_BACK, FL_FORWARD,
-    FL_OPTIC1, FL_OPTIC2, FL_DROP, FL_CLIP_COUNT
+    FL_OPTIC1, FL_OPTIC2, FL_DROP,
+    FL_FLATLINE_CLIP_COUNT = FL_DROP + 1,
+    FL_R99_EVO_P1_ATK_0 = FL_FLATLINE_CLIP_COUNT, FL_R99_EVO_P1_ATK_1,
+    FL_R99_EVO_P2_ATK_0, FL_R99_EVO_P2_ATK_1,
+    FL_R99_EVO_P3_ATK_0, FL_R99_EVO_P3_ATK_1,
+    FL_R99_EVO_P1_TAIL_0, FL_R99_EVO_P1_TAIL_1,
+    FL_R99_EVO_P2_TAIL_0, FL_R99_EVO_P2_TAIL_1,
+    FL_R99_EVO_P3_TAIL_0, FL_R99_EVO_P3_TAIL_1, FL_R99_EVO_P3_TAIL_2,
+    FL_CLIP_COUNT,
+    FL_R99_EVO_ATK_FIRST = FL_R99_EVO_P1_ATK_0, FL_R99_EVO_ATK_COUNT = 6,
+    FL_R99_EVO_TAIL_FIRST = FL_R99_EVO_P1_TAIL_0, FL_R99_EVO_TAIL_COUNT = 7
 } FlClipId;
 
 typedef enum {
@@ -106,6 +116,7 @@ void fl_mixer_r99_stop_hint(FlGunfireMixer *m);
 void fl_mixer_trigger_low_ammo_only(FlGunfireMixer *m, int remaining_clip);
 void fl_mixer_notify_stop_hint(FlGunfireMixer *m);
 void fl_mixer_trigger_evo(FlGunfireMixer *m, unsigned evo_index, float gain);
+void fl_mixer_trigger_r99_evo_from(FlGunfireMixer *m, const FlAudioPack *source, unsigned atk_index, unsigned tail_index, float gain);
 void fl_mixer_trigger_evo_from(FlGunfireMixer *m, const FlAudioPack *source, unsigned evo_index, float gain);
 void fl_mixer_stop_gunfire(FlGunfireMixer *m);
 void fl_mixer_fx(FlGunfireMixer *m, unsigned id, float gain);

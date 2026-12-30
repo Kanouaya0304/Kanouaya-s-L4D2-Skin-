@@ -19,17 +19,20 @@ static bool parse_audio(const void *buf, size_t size, FlAudioPack *out, bool r99
         FL_CLIP_LOWAMMO_CLICK09, FL_CLIP_LOWAMMO_CLICK08, FL_CLIP_LOWAMMO_TRIGGER,
         FL_CLIP_SHOT_B_0, FL_CLIP_SHOT_B_1, FL_CLIP_SHOT_B_2,
         FL_CLIP_SHOT_EXTRA_0, FL_CLIP_SHOT_EXTRA_1, FL_CLIP_SHOT_EXTRA_2,
-        FL_CLIP_EVO_LVL1_01, FL_CLIP_EVO_LVL1_02,
-        FL_CLIP_EVO_LVL2_01, FL_CLIP_EVO_LVL2_02,
-        FL_CLIP_EVO_LVL3_01, FL_CLIP_EVO_LVL3_02, FL_CLIP_EVO_LVL3_03
+        FL_R99_EVO_P1_ATK_0, FL_R99_EVO_P1_ATK_1,
+        FL_R99_EVO_P2_ATK_0, FL_R99_EVO_P2_ATK_1,
+        FL_R99_EVO_P3_ATK_0, FL_R99_EVO_P3_ATK_1,
+        FL_R99_EVO_P1_TAIL_0, FL_R99_EVO_P1_TAIL_1,
+        FL_R99_EVO_P2_TAIL_0, FL_R99_EVO_P2_TAIL_1,
+        FL_R99_EVO_P3_TAIL_0, FL_R99_EVO_P3_TAIL_1, FL_R99_EVO_P3_TAIL_2
     };
     const unsigned char *b = buf;
     if (!b || !out || size < 32) return false;
     unsigned count = word(b+16);
     if (r99 ? count != sizeof(slots)/sizeof(slots[0]) :
-              (count != FL_DEPLOY && count != FL_CLIP_COUNT)) return false;
+              (count != FL_DEPLOY && count != FL_FLATLINE_CLIP_COUNT)) return false;
     const size_t table = 32 + 32 * count;
-    if (size < table || memcmp(b, r99 ? "KNR99S03" : "KNSFX001", 8) ||
+    if (size < table || memcmp(b, r99 ? "KNR99S04" : "KNSFX001", 8) ||
         word(b+8) != 1 || word(b+12) != FL_RATE ||
         word(b+20) || word(b+24) || word(b+28)) return false;
     FlAudioPack pack = {0};
@@ -191,7 +194,7 @@ void fl_mixer_fx(FlGunfireMixer *m, unsigned id, float gain) {
 }
 
 void fl_mixer_fx_from(FlGunfireMixer *m, const FlAudioPack *source, unsigned id, float gain) {
-    if (id < FL_DEPLOY || id >= FL_CLIP_COUNT || !source->clips[id].frames ||
+    if (id < FL_DEPLOY || id >= FL_FLATLINE_CLIP_COUNT || !source->clips[id].frames ||
         !isfinite(gain) || gain <= 0) return;
     FlTrack track = id >= FL_OPTIC1 ? FL_OPTIC : FL_ACTION;
     if (track == FL_OPTIC || id == FL_DEPLOY) fade_track(m, track, 12);
@@ -275,6 +278,26 @@ void fl_mixer_trigger_evo_from(FlGunfireMixer *m, const FlAudioPack *source, uns
     }
     m->evo[slot] = (FlVoice){.track=FL_EVO, .clip=&source->clips[FL_CLIP_EVO_FIRST+evo_index],
                              .step=1., .gain=gain > 2.f ? 2.f : gain};
+}
+
+void fl_mixer_trigger_r99_evo_from(FlGunfireMixer *m, const FlAudioPack *source, unsigned atk_index, unsigned tail_index, float gain) {
+    if (!m || !source || atk_index >= FL_R99_EVO_ATK_COUNT || tail_index >= FL_R99_EVO_TAIL_COUNT ||
+        !isfinite(gain) || gain <= 0) return;
+    const FlClip *layers[] = {&source->clips[FL_R99_EVO_ATK_FIRST + atk_index],
+                              &source->clips[FL_R99_EVO_TAIL_FIRST + tail_index]};
+    if (!layers[0]->frames || !layers[1]->frames) return;
+    fade_track(m, FL_EVO, 80);
+    /* Reserve both slots before starting either layer. */
+    while (m->evo_active > FL_MAX_VOICES - 2) {
+        unsigned slot = 0;
+        for (unsigned i = 1; i < m->evo_active; ++i)
+            if (m->evo[i].fade_left < m->evo[slot].fade_left) slot = i;
+        --m->evo_active;
+        m->evo[slot] = m->evo[m->evo_active];
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        m->evo[m->evo_active++] = (FlVoice){.track=FL_EVO, .clip=layers[i],
+                                            .step=1., .gain=gain > 2.f ? 2.f : gain};
 }
 
 void fl_mixer_trigger_evo(FlGunfireMixer *m, unsigned evo_index, float gain) {

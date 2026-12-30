@@ -509,13 +509,16 @@ static void test_r99_evo_audio_pack(const char *path)
 
     FlAudioPack pack = {0};
     assert(r99_pack_parse(buf, (size_t)sz, &pack));
-    for (unsigned i = 0; i < FL_CLIP_EVO_COUNT; ++i)
-        assert(pack.clips[FL_CLIP_EVO_FIRST + i].frames > 44100 * 4);
+    assert(!memcmp(buf, "KNR99S04", 8));
+    for (unsigned i = 0; i < FL_R99_EVO_ATK_COUNT; ++i)
+        assert(pack.clips[FL_R99_EVO_ATK_FIRST + i].frames > 0);
+    for (unsigned i = 0; i < FL_R99_EVO_TAIL_COUNT; ++i)
+        assert(pack.clips[FL_R99_EVO_TAIL_FIRST + i].frames > 44100 * 4);
 
     FlGunfireMixer m;
     fl_mixer_init(&m, &pack, FL_PRESET_REAL_LIVELY, 12345u);
-    fl_mixer_trigger_evo_from(&m, &pack, 4, 1.0f); /* Phase 3 variant 01 */
-    assert(m.evo_active == 1);
+    fl_mixer_trigger_r99_evo_from(&m, &pack, 4, 4, 1.0f); /* Phase 3 variant 01 */
+    assert(m.evo_active == 2);
     float gun[512 * 2], evo[512 * 2], insp[512 * 2];
     float evo_pk = 0.0f, gun_pk = 0.0f;
     for (int block = 0; block < 20; ++block) {
@@ -527,7 +530,7 @@ static void test_r99_evo_audio_pack(const char *path)
     }
     assert(evo_pk > 0.10f && gun_pk == 0.0f); /* Strictly on independent evo bus! */
     free(buf);
-    printf("PASS: KNR99S03 7 evo clips parsed & routed to independent evo bus (evo_pk=%.3f, gun_pk=%.3f)\n",
+    printf("PASS: KNR99S04 13 evo clips parsed & routed to independent evo bus (evo_pk=%.3f, gun_pk=%.3f)\n",
            evo_pk, gun_pk);
 }
 

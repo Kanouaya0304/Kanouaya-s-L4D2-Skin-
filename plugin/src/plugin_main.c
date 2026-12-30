@@ -349,6 +349,11 @@ static bool evo_sound_bags_ready;
 typedef struct { ULONGLONG last_ms; double phase; } FlowClock;
 static FlowClock vm_flow, world_flow;
 
+typedef struct {
+    unsigned atk_idx, tail_idx;
+    EvoTrigger trigger;
+} R99PendingFx;
+
 /* Independent R-99 Party Starter evolution runtime (strictly isolated from Flatline). */
 static struct {
     EvoState evo;
@@ -356,10 +361,10 @@ static struct {
     R99VfxState fx;
     bool fx_trigger;
     EvoWaiting waiting_si;
-    PendingFx pending[MAX_PENDING_FX];
+    R99PendingFx pending[MAX_PENDING_FX];
     unsigned pending_count;
     EvoTrigger deferred_trigger;
-    EvoSoundBag sound_bags[3];
+    EvoSoundBag atk_bags[3], tail_bags[3];
     bool sound_bags_ready;
 } r99_evo_rt;
 
@@ -382,28 +387,39 @@ static void r99_ensure_evo_sound_bags(void)
     const uint64_t tick = GetTickCount64();
     const uint32_t seed = (uint32_t)tick ^ (uint32_t)(tick >> 32) ^
                           ((uint32_t)GetCurrentProcessId() * 0x9E3779B1u);
-    evo_sound_bag_init(&r99_evo_rt.sound_bags[0], 2, seed + 0x517CC1B7u);
-    evo_sound_bag_init(&r99_evo_rt.sound_bags[1], 2, seed + 0x27220A95u);
-    evo_sound_bag_init(&r99_evo_rt.sound_bags[2], 3, seed + 0xB5297A4Du);
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint32_t phase_seed = seed + i * 0x9E3779B9u;
+        evo_sound_bag_init(&r99_evo_rt.atk_bags[i], 2, phase_seed + 0x517CC1B7u);
+        evo_sound_bag_init(&r99_evo_rt.tail_bags[i], i == 2 ? 3 : 2, phase_seed + 0xB5297A4Du);
+    }
     r99_evo_rt.sound_bags_ready = true;
 }
 
 static void r99_reset_evo_sound_bags(void)
 {
     r99_ensure_evo_sound_bags();
-    for (unsigned i = 0; i < 3; ++i)
-        evo_sound_bag_reset(&r99_evo_rt.sound_bags[i]);
+    for (unsigned i = 0; i < 3; ++i) {
+        evo_sound_bag_reset(&r99_evo_rt.atk_bags[i]);
+        evo_sound_bag_reset(&r99_evo_rt.tail_bags[i]);
+    }
 }
 
-static SoundCue r99_pick_evo_sound(unsigned stage)
+static unsigned r99_next_layer(EvoSoundBag *bag)
+{
+    /* Cross-bag repeat suppression would lock two 2-way selectors in phase. */
+    if (bag->cursor == bag->count)
+        evo_sound_bag_reset(bag);
+    return evo_sound_bag_next(bag);
+}
+
+static void r99_pick_evo_layers(unsigned stage, unsigned *atk_idx, unsigned *tail_idx)
 {
     r99_ensure_evo_sound_bags();
-    if (stage == 1)
-        return (SoundCue)(SOUND_EVO_LVL1_01 + evo_sound_bag_next(&r99_evo_rt.sound_bags[0]));
-    if (stage == 2)
-        return (SoundCue)(SOUND_EVO_LVL2_01 + evo_sound_bag_next(&r99_evo_rt.sound_bags[1]));
-    return (SoundCue)(SOUND_EVO_LVL3_01 + evo_sound_bag_next(&r99_evo_rt.sound_bags[2]));
+    const unsigned i = stage == 1 ? 0 : stage == 2 ? 1 : 2;
+    *atk_idx = 2 * i + r99_next_layer(&r99_evo_rt.atk_bags[i]);
+    *tail_idx = 2 * i + r99_next_layer(&r99_evo_rt.tail_bags[i]);
 }
+
 static CRITICAL_SECTION lock;
 static INIT_ONCE lock_once = INIT_ONCE_STATIC_INIT;
 static _Thread_local char hud_menu[8192];
@@ -1821,14 +1837,13 @@ static void play_evo_sound_at(SoundCue cue, float gain)
     play_sound_at(cue, vpk_gain);
 }
 
-static void r99_play_evo_sound_at(SoundCue cue, float gain)
+static void r99_play_evo_layers_at(unsigned atk_idx, unsigned tail_idx, float gain)
 {
     const bool prev = ads_select_r99(true);
     const int evo_pct = ads_config_evo_vol_pct_get();
     ads_select_r99(prev);
     if (evo_pct <= 0) return;
-    if (cue >= SOUND_EVO_LVL1_01 && cue <= SOUND_EVO_LVL3_03 && r99_audio_is_ready())
-        r99_audio_trigger_evo((unsigned)(cue - SOUND_EVO_LVL1_01), gain);
+    r99_audio_trigger_evo_layers(atk_idx, tail_idx, gain);
 }
 
 static void play_low_ammo_for_clip(int remaining_clip)
@@ -1917,8 +1932,9 @@ static void r99_queue_stage_fx(GameContext game, EvoTrigger trigger)
         return;
     }
     evo_trigger_stage_fx(&r99_evo_rt.evo, trigger);
-    const SoundCue cue = r99_pick_evo_sound(r99_evo_rt.evo.stage);
-    r99_evo_rt.pending[r99_evo_rt.pending_count++] = (PendingFx){game.viewmodel_handle, cue, trigger};
+    R99PendingFx *fx = &r99_evo_rt.pending[r99_evo_rt.pending_count++];
+    fx->trigger = trigger;
+    r99_pick_evo_layers(r99_evo_rt.evo.stage, &fx->atk_idx, &fx->tail_idx);
 }
 
 static void queue_stage_fx(GameContext game, EvoTrigger trigger)
@@ -4121,9 +4137,9 @@ static void tick_frame(void *view_setup)
     if (active) {
         if (active_r99) {
             for (unsigned i = 0; i < r99_evo_rt.pending_count; ++i) {
-                const PendingFx *fx = &r99_evo_rt.pending[i];
+                const R99PendingFx *fx = &r99_evo_rt.pending[i];
                 r99_evo_rt.fx_trigger=true;
-                r99_play_evo_sound_at(fx->cue, fx->trigger == EVO_TRIGGER_PULSE ? 0.95f : 1.0f);
+                r99_play_evo_layers_at(fx->atk_idx, fx->tail_idx, fx->trigger == EVO_TRIGGER_PULSE ? 0.95f : 1.0f);
             }
             r99_evo_rt.pending_count = 0;
         } else {

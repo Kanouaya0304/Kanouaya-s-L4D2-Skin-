@@ -13,7 +13,7 @@ RAW = ROOT / 'stage0/raw_audio/decoded_wav'
 FIRE_RAW = ROOT / 'stage0/raw_audio/fire_wav'
 PACK = ROOT / 'release_v1/bin/neko/plugins/kanouaya_r99/audio/kanouaya_r99_sfx.ksfx'
 RATE = 44100
-MAGIC = b'KNR99S03'
+MAGIC = b'KNR99S04'
 NAMES = (
     'inspect', 'deploy', 'clip_out', 'clip_in', 'clip_locked',
     'slide_back', 'slide_forward', 'optic_1x', 'optic_drop',
@@ -22,9 +22,10 @@ NAMES = (
     'empty_tail', 'stop_tail_0', 'la_trigger',
     'shot_first_0', 'shot_first_1', 'shot_first_2',
     'loop_0', 'loop_1', 'stop_tail_1',
-    'evo_lvl1_01', 'evo_lvl1_02',
-    'evo_lvl2_01', 'evo_lvl2_02',
-    'evo_lvl3_01', 'evo_lvl3_02', 'evo_lvl3_03',
+    'evo_p1_atk_01', 'evo_p1_atk_02', 'evo_p2_atk_01', 'evo_p2_atk_02',
+    'evo_p3_atk_01', 'evo_p3_atk_02',
+    'evo_p1_tail_01', 'evo_p1_tail_02', 'evo_p2_tail_01', 'evo_p2_tail_02',
+    'evo_p3_tail_01', 'evo_p3_tail_02', 'evo_p3_tail_03',
 )
 
 # Flatline-identical 4x oversampled stereo-linked soft-knee peak protection.
@@ -254,24 +255,30 @@ def gunfire_clips():
     )
 
 
+def evo_peaks(stems):
+    # Measure complete zero-aligned pairs, including the longer layer's decay.
+    sample = true = 0.0
+    for base, tails in ((0, 2), (2, 2), (4, 3)):
+        for atk in stems[base:base + 2]:
+            for tail in stems[6 + base:6 + base + tails]:
+                pair = mix_layers([(0, atk, 1.), (0, tail, 1.)])
+                sample = max(sample, peak(pair))
+                true = max(true, peak(resample_poly(pair, OVERSAMPLE, 1, axis=0)))
+    return sample, true
+
+
 def evo_clips():
-    """R-99 Outurbana Miles v50 reactive FX: parallel 0 dB Atk + Tail dual selector trees."""
-    pairs = (
-        ('Phase1_Atk_2ch_v1_01', 'Phase1_Tail_2ch_v1_01'),
-        ('Phase1_Atk_2ch_v1_02', 'Phase1_Tail_2ch_v1_02'),
-        ('Phase2_Atk_2ch_v1_01', 'Phase2_Tail_2ch_v1_01'),
-        ('Phase2_Atk_2ch_v1_02', 'Phase2_Tail_2ch_v1_02'),
-        ('Phase3_Atk_2ch_v1_01', 'Phase3_Tail_2ch_v1_01'),
-        ('Phase3_Atk_2ch_v1_02', 'Phase3_Tail_2ch_v1_02'),
-        ('Phase3_Atk_2ch_v1_01', 'Phase3_Tail_2ch_v1_03'),
-    )
     raw = []
-    for atk, tail in pairs:
-        a = load_raw('R99_Outurbana_ReactiveFX_' + atk)
-        t = load_raw('R99_Outurbana_ReactiveFX_' + tail)
-        raw.append(fade_out(mix_layers([(0, a, 1.0), (0, t, 1.0)]), 60))
-    # Preserve Apex Phase 1 -> 2 -> 3 relative loudness progression under one shared soft-knee master.
-    return tuple(master_group(raw, drive_db=2.0))
+    for name in NAMES[26:]:
+        _, phase, layer, take = name.split('_')
+        src = f'R99_Outurbana_ReactiveFX_Phase{phase[1]}_{layer.title()}_2ch_v1_{take}'
+        raw.append(fade_out(center_dc(load_raw(src)), 60))
+    sample, true = evo_peaks(raw)
+    # One linear gain for all phases and both selectors; reserve float32 rounding margin.
+    gain = min(1. / max(map(peak, raw)), db(MASTER_PEAK_DB) / sample,
+               db(min(MASTER_PEAK_DB, TRUE_PEAK_LIMIT_DB)) / true) * (1. - 1e-6)
+    print(f'Evo shared gain: {gain:.9f} ({dbfs(gain):+.4f} dB)')
+    return tuple(x * gain for x in raw)
 
 
 def clips():
@@ -358,10 +365,13 @@ def readback(path):
     data = path.read_bytes()
     assert struct.unpack_from('<8sIII', data) == (MAGIC, 1, RATE, len(NAMES))
     cursor = 32 * (1 + len(NAMES))
+    stems = []
     for i, name in enumerate(NAMES):
         ident, n, offset, gain = struct.unpack_from('<IIIf', data, 32 * (1 + i))
         assert (ident, offset, gain) == (i, cursor, 1.) and n > 0
         x = np.frombuffer(data, '<f4', 2 * n, cursor).reshape(n, 2).astype(np.float64)
+        if i >= 26:
+            stems.append(x)
         pk = peak(x)
         assert np.isfinite(x).all() and 0 < pk <= 1.0
         mag = np.max(np.abs(x), axis=1)
@@ -374,7 +384,10 @@ def readback(path):
             assert abs(n / RATE - 10.54) < 0.005
         print(f'{name:14s} {n:6d} ({n/RATE:6.3f}s) pk={dbfs(pk):+6.2f}dB act_rms={dbfs(act_rms):+6.2f}dB rms10={dbfs(rms10):+6.2f}dB ({rms10:.4f})')
         cursor += 8 * n
-    assert cursor == len(data)
+    assert cursor == len(data) and len(stems) == 13
+    sample, true = evo_peaks(stems)
+    assert sample <= db(MASTER_PEAK_DB) and true <= db(min(MASTER_PEAK_DB, TRUE_PEAK_LIMIT_DB))
+    print(f'14 pairs: sample={dbfs(sample):.6f} dBFS true={dbfs(true):.6f} dBTP dry={max(map(peak, stems)):.8f}')
 
 
 if __name__ == '__main__':

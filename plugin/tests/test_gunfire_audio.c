@@ -1244,7 +1244,7 @@ int main(int argc, char **argv) {
     reject(data,size,36,0);
     reject(data,size,36,UINT32_MAX);
     reject(data,size,40,0xfffffff8u);
-    CHECK(!memcmp(data,"KNSFX001",8) && FL_CLIP_COUNT==39 && FL_PRESET_COUNT==3);
+    CHECK(!memcmp(data,"KNSFX001",8) && FL_FLATLINE_CLIP_COUNT==39 && FL_PRESET_COUNT==3);
     memcpy(data,"FLAUDIO6",8);
     CHECK(!fl_pack_parse(data,size,&pack));
     memcpy(data,"KNSFX002",8);
@@ -1256,7 +1256,7 @@ int main(int argc, char **argv) {
     reject(data,size,16,24);
     reject(data,size,8,3);
     reject(data,size,16,17);
-    const uint32_t table = 32 + 32 * FL_CLIP_COUNT;
+    const uint32_t table = 32 + 32 * FL_FLATLINE_CLIP_COUNT;
     for (unsigned i=20;i<=28;i+=4) reject(data,size,i,1);
     for (unsigned i=48;i<=60;i+=4) reject(data,size,i,1);
     reject(data,size,44,0x7fc00000);

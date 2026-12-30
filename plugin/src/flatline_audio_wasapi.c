@@ -171,10 +171,21 @@ bool r99_audio_trigger_inspect(float gain)
     return isfinite(gain) && gain > 0 && r99_audio_is_ready() && send_command(R99_INSPECT, 0, gain);
 }
 
+static bool valid_r99_layers(unsigned atk, unsigned tail, float gain)
+{
+    return atk < FL_R99_EVO_ATK_COUNT && tail < FL_R99_EVO_TAIL_COUNT && isfinite(gain) && gain > 0;
+}
+
+bool r99_audio_trigger_evo_layers(unsigned atk_index, unsigned tail_index, float gain)
+{
+    return r99_audio_is_ready() && valid_r99_layers(atk_index, tail_index, gain) &&
+           send_command(R99_EVO, (int)((atk_index << 8) | tail_index), gain);
+}
+
 bool r99_audio_trigger_evo(unsigned evo_index, float gain)
 {
-    return r99_audio_is_ready() && evo_index < FL_CLIP_EVO_COUNT && isfinite(gain) && gain > 0 &&
-           send_command(R99_EVO, (int)evo_index, gain);
+    /* Legacy pair 6 used Phase 3 Atk 01 and Tail 03. */
+    return r99_audio_trigger_evo_layers(evo_index == 6 ? 4 : evo_index, evo_index, gain);
 }
 
 bool flatline_audio_trigger_shot_at(int rem, float soundtime) { return flatline_audio_is_ready() && send_command(SHOT, rem, soundtime); }
@@ -187,7 +198,7 @@ bool flatline_audio_trigger_evo(unsigned evo_index, float gain)
 }
 bool flatline_audio_fx(unsigned id, float gain)
 {
-    return id >= FL_DEPLOY && id < FL_CLIP_COUNT && atomic_load(&diag.has_fx) &&
+    return id >= FL_DEPLOY && id < FL_FLATLINE_CLIP_COUNT && atomic_load(&diag.has_fx) &&
         isfinite(gain) && gain > 0 && send_command(PLAY_FX, (int)id, gain);
 }
 bool flatline_audio_trigger_inspect(float gain)
@@ -508,7 +519,8 @@ static void mix(FlGunfireMixer *m, uint32_t epoch, float *samples, UINT n, float
         } else if (c.kind == PLAY_EVO || c.kind == R99_EVO || c.kind == STOP_EVO) {
             render_to(m, out, &cursor, at);
             if (c.kind == PLAY_EVO) fl_mixer_trigger_evo(m, (unsigned)c.value, c.soundtime);
-            else if (c.kind == R99_EVO) fl_mixer_trigger_evo_from(m, &audio.r99_pack, (unsigned)c.value, c.soundtime);
+            else if (c.kind == R99_EVO)
+                fl_mixer_trigger_r99_evo_from(m, &audio.r99_pack, (unsigned)c.value >> 8, c.value & 255, c.soundtime);
             else fl_mixer_stop_evo(m);
         } else if (c.kind == HARD_STOP || c.kind == SET_PRESET || c.kind == STOP_GUNFIRE) {
             render_to(m, out, &cursor, at);
@@ -658,9 +670,10 @@ bool fl_test_evo_at(int64_t qpc, unsigned index, float gain)
 {
     return push((Command){PLAY_EVO,(int)index,1,qpc,gain});
 }
-bool r99_test_evo_at(int64_t qpc, unsigned index, float gain)
+bool r99_test_evo_layers_at(int64_t qpc, unsigned atk_index, unsigned tail_index, float gain)
 {
-    return push((Command){R99_EVO,(int)index,1,qpc,gain});
+    return valid_r99_layers(atk_index, tail_index, gain) &&
+           push((Command){R99_EVO,(int)((atk_index << 8) | tail_index),1,qpc,gain});
 }
 bool fl_test_stop_evo_at(int64_t qpc) { return push((Command){STOP_EVO,0,1,qpc,0}); }
 bool fl_test_stop_gunfire_at(int64_t qpc) { return push((Command){STOP_GUNFIRE,0,1,qpc,0}); }

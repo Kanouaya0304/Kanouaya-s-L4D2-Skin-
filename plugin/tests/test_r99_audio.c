@@ -6,6 +6,57 @@
 #include <assert.h>
 #include <stdio.h>
 
+static void test_evo_layers(const FlClip *clips)
+{
+    r99_reset_evo_sound_bags();
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned base = 2 * i, tails = i == 2 ? 3 : 2;
+        assert(r99_evo_rt.atk_bags[i].count == 2 && r99_evo_rt.tail_bags[i].count == tails);
+        assert(r99_evo_rt.atk_bags[i].rng != r99_evo_rt.tail_bags[i].rng);
+        r99_evo_rt.atk_bags[i].rng = 12345u + i;
+        r99_evo_rt.tail_bags[i].rng = 54321u + i;
+        unsigned seen = 0;
+        for (unsigned j = 0; j < 96; ++j) {
+            unsigned a, t;
+            r99_pick_evo_layers(i + 1, &a, &t);
+            assert(a - base < 2 && t - base < tails);
+            seen |= 1u << ((a - base) * tails + t - base);
+        }
+        assert(seen == (1u << (2 * tails)) - 1);
+    }
+    FlGunfireMixer m;
+    const FlAudioPack empty = {0};
+    fl_mixer_init(&m, &empty, FL_PRESET_REAL_LIVELY, 123);
+    float out[4096 * 2];
+    assert(!r99_audio_trigger_evo_layers(6, 0, 1) && !r99_audio_trigger_evo_layers(0, 7, 1));
+    assert(!r99_audio_trigger_evo_layers(0, 0, NAN) && !r99_audio_trigger_evo_layers(0, 0, 0));
+    assert(r99_test_evo_layers_at(100, 1, 0, .95f));
+    fl_test_mix(&m, out, 64, 164);
+    assert(m.evo_active == 2 && m.evo[0].clip == &clips[FL_R99_EVO_P1_ATK_1]);
+    assert(m.evo[1].clip == &clips[FL_R99_EVO_P1_TAIL_0]);
+    for (unsigned i = 0; i < 2; ++i)
+        assert(m.evo[i].pos == 64 && m.evo[i].step == 1 && m.evo[i].gain == .95f);
+    fl_mixer_trigger_r99_evo_from(&m, &empty, 0, 0, 1);
+    assert(m.evo_active == 2 && !m.evo[0].fade_left && !m.evo[1].fade_left);
+    assert(r99_test_evo_layers_at(164, 4, 6, 1));
+    fl_test_mix(&m, out, 64, 228);
+    assert(m.evo_active == 4 && m.evo[2].clip == &clips[FL_R99_EVO_P3_ATK_0]);
+    assert(m.evo[3].clip == &clips[FL_R99_EVO_P3_TAIL_2]);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(m.evo[i].fade_left == 3528 - 64 && m.evo[i].pos == 128);
+        assert(!m.evo[i+2].fade_left && m.evo[i+2].pos == 64);
+    }
+    fl_test_mix(&m, out, 4096, 4324);
+    assert(m.evo_active == 2 && m.evo[0].pos == 4160 && m.evo[1].pos == 4160);
+    for (unsigned i = 0; i < FL_MAX_VOICES / 2; ++i)
+        fl_mixer_trigger_r99_evo_from(&m, &audio.r99_pack, 2, 3, 3);
+    assert(m.evo_active == FL_MAX_VOICES);
+    const FlVoice *last = &m.evo[m.evo_active - 2];
+    assert(last[0].clip == &clips[FL_R99_EVO_P2_ATK_0] && last[1].clip == &clips[FL_R99_EVO_P2_TAIL_1]);
+    assert(last[0].gain == 2 && last[1].gain == 2 && !last[0].fade_left && !last[1].fade_left);
+    puts("PASS R99 evo: 4+4+6 pairs, synchronized layers, 80 ms fade and full voice pool");
+}
+
 int main(int argc, char **argv)
 {
     wchar_t path[MAX_PATH];
@@ -19,7 +70,9 @@ int main(int argc, char **argv)
     const FlClip *clips = audio.r99_pack.clips;
     assert(clips[FL_CLIP_INSPECT].frames == 464692);
     for (unsigned i = 0; i <= FL_CLIP_SHOT_EXTRA_2; ++i) assert(clips[i].frames > 0);
-    for (unsigned i = FL_CLIP_EVO_FIRST; i < FL_CLIP_INSPECT; ++i) assert(clips[i].frames > 0);
+    for (unsigned i = FL_CLIP_EVO_FIRST; i < FL_CLIP_INSPECT; ++i) assert(!clips[i].frames);
+    for (unsigned i = FL_R99_EVO_ATK_FIRST; i < FL_CLIP_COUNT; ++i) assert(clips[i].frames > 0);
+    test_evo_layers(clips);
     for (unsigned i = FL_CLIP_KNOCKDOWN_FIRST; i < FL_DEPLOY; ++i) assert(!clips[i].frames);
     assert(!clips[FL_OPTIC2].frames && !clips[FL_CHARGE].frames);
     assert(!r99_audio_fx(FL_CLIP_SHOT_B_0, 1) && !r99_audio_fx(FL_OPTIC2, 1));

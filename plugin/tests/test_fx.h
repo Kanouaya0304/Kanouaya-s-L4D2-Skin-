@@ -15,7 +15,7 @@ static void test_fx(const FlAudioPack *pack) {
     const char *names[]={"AK47.Deploy","AK47.ClipOut","AK47.ClipIn","AK47.ClipLocked","KanouFlatline.ReloadCharge","AK47.SlideBack","AK47.SlideForward"};
     FlGunfireMixer m;
     float out[4096];
-    for(unsigned id=FL_DEPLOY;id<FL_CLIP_COUNT;++id){
+    for(unsigned id=FL_DEPLOY;id<FL_FLATLINE_CLIP_COUNT;++id){
         fl_test_timeline();
         fl_mixer_init(&m,pack,FL_PRESET_REAL_LIVELY,123);
         if(id<FL_OPTIC1){
@@ -52,7 +52,7 @@ static void test_fx(const FlAudioPack *pack) {
     CHECK(routes[1].queued==6 && routes[1].duplicate==6 && routes[1].native==2);
     CHECK(routes[2].queued==3 && !routes[2].native);
     fl_test_timeline();
-    CHECK(!flatline_audio_fx(FL_CLIP_COUNT,1) && !flatline_audio_fx(FL_IN,NAN));
+    CHECK(!flatline_audio_fx(FL_FLATLINE_CLIP_COUNT,1) && !flatline_audio_fx(FL_IN,NAN));
     CHECK(fl_test_load(L"audio/legacy.ksfx") && !flatline_audio_fx(FL_IN,1) && flatline_audio_trigger_inspect(1));
     puts("PASS 10 FX, local/remote routing, equip twice, duplicate suppression, cancellation, queue full, device offline, legacy pack");
 }
