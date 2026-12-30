@@ -1501,7 +1501,9 @@ static HRESULT r99_bind_body(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,con
     static const UINT slots[2][7]={{0,1,2,3,4,6,7},{23,24,25,26,27,28,7}};
     for(UINT i=0;i<7;i++)
         TRY(pbr_sampler(dev,i,bm.textures[slots[skin][i]],i==0||i==3||i==4||i==5,false));
-    static const PBRSurface body={.map_mip=1,.lift=.25f,.metal=1,.gloss=1};
+    const bool party_body=body_pass && s->skin_variant==0;
+    const PBRSurface body={.map_mip=1,.lift=body_pass ? (skin==1 ? .30f : .50f) : .25f,
+                           .metal=party_body ? 1.30f : 1.f,.gloss=party_body ? 1.10f : 1.f};
     float vb=brightness_scale(s->has_brightness,s->vfx_bright_scale);
     float light[2][4]={0};
     if(fx && fx->dlight.radius>0 && fx->dlight.col[0]+fx->dlight.col[1]+fx->dlight.col[2]>0) {
