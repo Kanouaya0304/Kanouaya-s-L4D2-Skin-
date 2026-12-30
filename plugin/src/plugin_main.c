@@ -133,8 +133,8 @@ typedef struct {
     AdsConfig config;
     AdsState ads;
     wchar_t config_path[PLUGIN_PATH_SIZE], log_path[PLUGIN_PATH_SIZE];
-    VtableHook bootstrap_hook, view_hook, draw_hook, studio_array_hook, vm_hooks[MAX_VIEWMODEL_HOOKS];
-    _Atomic(VtableEntry) draw_original, studio_array_original;
+    VtableHook bootstrap_hook, view_hook, draw_hook, studio_array_hook, studio_array1_hook, vm_hooks[MAX_VIEWMODEL_HOOKS];
+    _Atomic(VtableEntry) draw_original, studio_array_original, studio_array1_original;
     GetClientModeFn get_client_mode;
     bool map_transitioning;
     void *active_ak47_vm, *active_arms_vm;
@@ -693,7 +693,7 @@ static _Atomic unsigned world_diag;
 enum { RW_NAME=1, RW_MATCH=2, RW_MAIN=4, RW_ROOT=8, RW_POSE=16,
        RW_CAMERA=32, RW_SUBMIT=64, RW_RIGID=128, RW_NOSHADOW=256, RW_ARRAY=512,
        RW_ARRAY_COLOR=1024, RW_ARRAY_SENT=2048, RW_BAD_POSE=4096, RW_ARRAY_FAIL=8192,
-       RW_ARRAY_SKIP=16384, RW_DEPTH=32768, RW_OUTLINE=65536, RW_OTHER=131072 };
+       RW_ARRAY_SKIP=16384, RW_DEPTH=32768, RW_OUTLINE=65536, RW_OTHER=131072, RW_ARRAY1=262144 };
 static _Atomic unsigned rw_array_flags,rw_stride;
 static _Atomic unsigned rw_path, rw_flags;
 static unsigned rw_last_path, rw_last_selection, rw_last_draw, rw_start_draw, rw_reports;
@@ -5509,6 +5509,15 @@ _Static_assert(sizeof(StudioModelArray2Entry) == 16, "Retail StudioModelArray2En
 
 typedef void (SDK_THISCALL *DrawModelArray2Fn)(void *, const void *, int, StudioModelArray2Entry *, int, int);
 
+typedef struct {
+    int flashlight_count;
+    const void *flashlights;
+    const void *studiohdr;
+    const void *hwdata;
+} StudioModelArrayInfo;
+_Static_assert(sizeof(StudioModelArrayInfo) == 16, "Retail StudioModelArrayInfo");
+typedef void (SDK_THISCALL *DrawModelArrayFn)(void *, const StudioModelArrayInfo *, int, void *, int, int);
+
 static bool threat_hdr_matches(const void *hdr, int mode)
 {
     if (!hdr || !memory_access(hdr, 76, false) || memcmp(hdr, "IDST", 4) != 0)
@@ -5633,6 +5642,52 @@ static void native_array(void *self, const void *pInfo, int count,
 static bool r99_array_color(unsigned flags)
 {
     return !(flags & ~(1u|4u|8u|16u|32u));
+}
+
+// Slot 44 draws one model with a flat instance array, including weapon clones.
+static void SDK_THISCALL hook_DrawModelArray(void *self,const StudioModelArrayInfo *info,int count,
+                                            void *instances,int stride,int flags)
+{
+    const DrawModelArrayFn original=(DrawModelArrayFn)atomic_load_explicit(
+        &plugin.studio_array1_original,memory_order_acquire);
+    if(!original) return;
+    if(!info || !instances || count<=0 || count>4096 || stride<0x48) {
+        original(self,info,count,instances,stride,flags);
+        return;
+    }
+    const unsigned char *hdr=info->studiohdr;
+    if(!hdr || memcmp(hdr+8,"\x9b\x24\xb4\xdf",4) ||
+       !memory_access(hdr,R99_WORLD_HEADER_BYTES,false) || !r99_model_match(hdr,true)) {
+        original(self,info,count,instances,stride,flags);
+        return;
+    }
+    rw_mark(RW_ARRAY|RW_ARRAY1);
+    atomic_store_explicit(&rw_array_flags,(unsigned)flags,memory_order_relaxed);
+    atomic_store_explicit(&rw_stride,(unsigned)stride,memory_order_relaxed);
+    // Exclude depth overrides and both halves of split draws.
+    if(stride!=0x48 || !r99_array_color((unsigned)flags) || (flags&1u)) {
+        rw_mark(RW_ARRAY_SKIP);
+        original(self,info,count,instances,stride,flags);
+        return;
+    }
+    rw_mark(RW_ARRAY_COLOR);
+    if(!info->hwdata || !memory_access(instances,(size_t)count*(size_t)stride,false)) {
+        original(self,info,count,instances,stride,flags);
+        return;
+    }
+    unsigned char *data=instances;
+    int first=0;
+    for(int j=0;j<count;++j) {
+        const Matrix3x4 *pose;
+        memcpy(&pose,data+(size_t)j*stride+12,sizeof(pose));
+        Matrix3x4 root;
+        if(!r99_model_root(pose,root)) { rw_mark(RW_BAD_POSE); continue; }
+        if(!submit_world_frame(&root,true)) { rw_mark(RW_ARRAY_FAIL); continue; }
+        rw_mark(RW_ARRAY_SENT);
+        if(j>first) original(self,info,j-first,data+(size_t)first*stride,stride,flags);
+        first=j+1;
+    }
+    if(first<count) original(self,info,count-first,data+(size_t)first*stride,stride,flags);
 }
 
 static void SDK_THISCALL hook_DrawModelArray2(void *self,const void *info,int count,
@@ -5896,6 +5951,11 @@ static void try_init_runtime(bool defer_client_mode)
                             STUDIORENDER_DrawModelArray2, (VtableEntry)hook_DrawModelArray2, &plugin.studio_array_original)) {
         log_line("DrawModelArray2 hook installed slot=%d", STUDIORENDER_DrawModelArray2);
     }
+    if (plugin.studio_render && !plugin.studio_array1_hook.slot &&
+        vtable_hook_install(&plugin.studio_array1_hook, vtable_of(plugin.studio_render),
+                            STUDIORENDER_DrawModelArray, (VtableEntry)hook_DrawModelArray, &plugin.studio_array1_original)) {
+        log_line("DrawModelArray hook installed slot=%d", STUDIORENDER_DrawModelArray);
+    }
     if (!plugin.cvar) {
         const HMODULE vstdlib = GetModuleHandleW(L"vstdlib.dll");
         if (vstdlib && (plugin.cvar = bind_interface(vstdlib, "VEngineCvar007")))
@@ -6008,6 +6068,15 @@ static bool unbind_runtime(void)
                            (LPCWSTR)(uintptr_t)&hook_DrawModelArray2, &module);
         restored = false;
     } else if (!vtable_hook_uninstall(&plugin.studio_array_hook)) {
+        restored = false;
+    }
+    if (memory_access(plugin.studio_array1_hook.slot, sizeof(VtableEntry), false) &&
+        *plugin.studio_array1_hook.slot != plugin.studio_array1_hook.replacement) {
+        HMODULE module;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)(uintptr_t)&hook_DrawModelArray, &module);
+        restored = false;
+    } else if (!vtable_hook_uninstall(&plugin.studio_array1_hook)) {
         restored = false;
     }
     if (!vtable_hook_uninstall(&plugin.view_hook))

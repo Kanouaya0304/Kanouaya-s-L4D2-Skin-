@@ -1,5 +1,14 @@
 /* Exercise production callbacks with an offline consumer instead of a device. */
+// Keep submit_world_frame real; replace only the offline renderer boundary.
+#define vfx_d3d9_is_ready array_ready
+#define vfx_d3d9_prepare_snapshot array_prepare
+#define r99_pbr_pose array_pose
+#define vfx_d3d9_submit_frame array_submit
 #include "plugin_main.c"
+#undef vfx_d3d9_is_ready
+#undef vfx_d3d9_prepare_snapshot
+#undef r99_pbr_pose
+#undef vfx_d3d9_submit_frame
 #include "flatline_audio_wasapi.h"
 #include "ads_state.h"
 #include <stdio.h>
@@ -1214,6 +1223,111 @@ static void test_world(void)
     puts("PASS world rig 4 skins x 4 stages, 14 strokes, 12 anchors, distance and invalid poses");
 }
 
+static bool array_live;
+static int submissions, native_calls;
+static struct { void *data; int count,stride,flags; } runs[8];
+static DrawModelArrayFn saved_draw;
+static StudioModelArrayInfo array_info;
+
+bool array_ready(void) { return array_live; }
+bool array_prepare(VfxFrameSnapshot *s) { return array_live && s; }
+bool array_pose(PBRFrameSnapshot *s,const Matrix3x4 *bones,const Matrix3x4 *panels,bool world,unsigned optic)
+{
+    CHECK(array_live && bones && !panels && world && optic==2);
+    s->world=s->r99=s->active=true;
+    s->optic=optic;
+    return true;
+}
+bool array_submit(const VfxFrameSnapshot *s,void *queue)
+{
+    CHECK(!queue && s->pbr.world && s->pbr.r99 && s->pbr.optic==2 && s->pbr.skin_variant==1);
+    CHECK(s->sim.base_pose.valid && s->r99_fx.time==5.f);
+    ++submissions;
+    return s->sim.base_pose.mat[0][3]!=99.f;
+}
+static void *SDK_THISCALL array_context(void *self) { return self; }
+static void *SDK_THISCALL array_queue(void *self) { (void)self; return NULL; }
+static int SDK_THISCALL array_release(void *self) { (void)self; return 0; }
+static void SDK_THISCALL array_flush(void *self,bool sync) { CHECK(self && !sync); }
+static void SDK_THISCALL array_matrix(void *self,int mode,float *m)
+{
+    CHECK(self);
+    m[0]=m[5]=1;
+    if(mode==MATERIAL_VIEW) m[10]=m[15]=1;
+    else m[14]=-1;
+}
+static void SDK_THISCALL array_native(void *self,const StudioModelArrayInfo *info,int n,void *data,int stride,int flags)
+{
+    CHECK(self==plugin.studio_render && info==&array_info && native_calls<8);
+    runs[native_calls].data=data;
+    runs[native_calls].count=n;
+    runs[native_calls].stride=stride;
+    runs[native_calls++].flags=flags;
+}
+static void SDK_THISCALL array_chain(void *self,const StudioModelArrayInfo *info,int n,void *data,int stride,int flags)
+{
+    saved_draw(self,info,n,data,stride,flags);
+}
+
+static void test_world_array(void)
+{
+    memset(&plugin,0,sizeof(plugin));
+    plugin.configured=true;
+    VtableEntry table[45]={[44]=(VtableEntry)array_native}, *studio=table;
+    plugin.studio_render=&studio;
+    try_init_runtime(true);
+    saved_draw=(DrawModelArrayFn)table[44];
+    CHECK(saved_draw==hook_DrawModelArray && atomic_load(&plugin.studio_array1_original)==(VtableEntry)array_native);
+    VtableEntry methods[]={
+        [MATSYS080_GetRenderContext]=(VtableEntry)array_context,
+        [MATCTX_GetMatrix_VMatrix]=(VtableEntry)array_matrix,
+        [MATCTX_Flush]=(VtableEntry)array_flush,
+        [MATCTX_GetCallQueue]=(VtableEntry)array_queue,
+        [MATCTX_Release]=(VtableEntry)array_release
+    }, *materials=methods;
+    world_frame.materials=&materials;
+    world_frame.r99_optic=2;
+    world_frame.r99_fx.time=5.f;
+    atomic_store(&r99_world_skin,1);
+    array_live=true;
+    uint32_t hdr[2868/4]={[0]=0x54534449,[1]=49,[2]=0xdfb4249b,[76/4]=2868,
+        [156/4]=1,[160/4]=664,[232/4]=2,[236/4]=1580,[1692/4]=3066,[1840/4]=499,[1988/4]=519};
+    strcpy((char *)hdr+12,"w_models/weapons/w_smg_a.mdl");
+    array_info=(StudioModelArrayInfo){0,NULL,hdr,hdr};
+    unsigned char data[6][0x48]={0};
+    Matrix3x4 ok={{1,0,0,10},{0,1,0,20},{0,0,1,30}},fail={{1,0,0,99},{0,1,0,20},{0,0,1,30}};
+    const Matrix3x4 *poses[]={NULL,&ok,&fail,NULL,&ok,NULL};
+    for(int i=0;i<6;++i) memcpy(data[i]+12,&poses[i],sizeof(poses[i]));
+    saved_draw(&studio,&array_info,1,data[1],0x48,0);
+    CHECK(!native_calls && submissions==1 && (atomic_load(&rw_path)&RW_ARRAY1));
+    const int passes[][2]={{0x60,1},{0x60,0},{0x48,1},{0x48,2},{0x48,0}};
+    for(int i=0;i<5;i++) {
+        if(i==4) hdr[2]=0;
+        saved_draw(&studio,&array_info,1,data[1],passes[i][0],passes[i][1]);
+        CHECK(native_calls==i+1 && runs[i].data==data[1] && runs[i].count==1 && submissions==1);
+        CHECK(runs[i].stride==passes[i][0] && runs[i].flags==passes[i][1]);
+    }
+    hdr[2]=0xdfb4249b;
+    native_calls=0;
+    saved_draw(&studio,&array_info,6,data,0x48,0);
+    CHECK(submissions==4 && native_calls==3);
+    CHECK(runs[0].data==data[0] && runs[0].count==1);
+    CHECK(runs[1].data==data[2] && runs[1].count==2);
+    CHECK(runs[2].data==data[5] && runs[2].count==1);
+    array_live=false;
+    CHECK(unbind_runtime() && table[44]==(VtableEntry)array_native);
+    try_init_runtime(true);
+    CHECK(table[44]==(VtableEntry)saved_draw);
+    table[44]=(VtableEntry)array_chain;
+    CHECK(!unbind_runtime() && table[44]==(VtableEntry)array_chain);
+    ((DrawModelArrayFn)table[44])(&studio,&array_info,1,data[1],0x48,0);
+    CHECK(native_calls==4 && runs[3].data==data[1]);
+    table[44]=(VtableEntry)saved_draw;
+    CHECK(unbind_runtime() && table[44]==(VtableEntry)array_native);
+    plugin.studio_render=NULL;
+    puts("PASS R99 DrawModelArray slot 44: world submit, pass filters, mixed runs, restore and chain");
+}
+
 int main(int argc, char **argv) {
     test_log_limit();
     test_routing();
@@ -1296,7 +1410,7 @@ int main(int argc, char **argv) {
         fl_test_live(false);
         puts("PASS knockdown WASAPI queue command & timeline mix");
     }
-    test_fx(&pack); test_world(); DeleteCriticalSection(&lock);
+    test_fx(&pack); test_world(); test_world_array(); DeleteCriticalSection(&lock);
     free(data);
     puts("ALL PASS");
     return 0;

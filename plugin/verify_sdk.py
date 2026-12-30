@@ -332,6 +332,10 @@ def audit_retail(game):
     slot("engine", 0x373864, 19, 0xE0600, "VEngineModel016::DrawModelExecute")
     require("studiorender", 0x7F6DC, b"VStudioRender026\0")
     slot("studiorender", 0x7F03C, 43, 0x6A5E0, "VStudioRender026::DrawModelArray2")
+    slot("studiorender", 0x7F03C, 44, 0x6A3E0, "VStudioRender026::DrawModelArray")
+    require("studiorender", 0x6A577, bytes.fromhex("5d c2 14 00"))
+    # mov esi,[eax+0xc] (hwdata); mov esi,[esi+8]; mov eax,[eax+8] (studiohdr)
+    require("studiorender", 0x60C81, bytes.fromhex("8b700c 8b7608 8b4008"))
     require("studiorender", 0x6A7EB, bytes.fromhex("5d c2 14 00"))
     require("engine", 0xE0624, bytes.fromhex("8b472c 898dc4fdffff 8bc8 8bd0 c1e91e c1ea1c"))
     require("engine", 0xE0658, bytes.fromhex("8b471c"))
@@ -580,6 +584,7 @@ def main():
         "MODELRENDER_ForcedMaterialOverride": 1,
         "MODELRENDER_DrawModelExecute": 19,
         "STUDIORENDER_DrawModelArray2": 43,
+        "STUDIORENDER_DrawModelArray": 44,
         "DME_STATE_STUDIOHDR_OFFSET": 0x00,
         "DME_STATE_RENDERABLE_OFFSET": 0x08,
         "DME_INFO_RENDERABLE_OFFSET": 0x18,

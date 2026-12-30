@@ -122,6 +122,7 @@ enum {
     MODELRENDER_ForcedMaterialOverride = 1,
     MODELRENDER_DrawModelExecute = 19,
     STUDIORENDER_DrawModelArray2 = 43,
+    STUDIORENDER_DrawModelArray = 44,
     DME_STATE_STUDIOHDR_OFFSET = 0x00,
     DME_STATE_RENDERABLE_OFFSET = 0x08,
     DME_INFO_RENDERABLE_OFFSET = 0x18,
