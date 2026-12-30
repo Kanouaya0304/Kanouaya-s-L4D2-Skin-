@@ -1,39 +1,28 @@
 # Kanouaya's L4D2 Skins
 
-Left 4 Dead 2 原创武器模组与 Left4Neko (L4N) 插件皮肤发布仓库（作者：Kanouaya）。
+Left 4 Dead 2 原创武器模组与 Left4Neko (L4N) 皮肤发布仓库（作者：Kanouaya）。
 
-本仓库采用 **「共享特效平台 + 武器本体 VPK」** 分拆发布架构：
-- **武器本体 VPK** 可单独安装，作为原生回退版本正常游玩；
-- **共享特效平台**（所有 Apex 进化皮肤共用同一份 `Kanouaya_Skin.dll`）安装后即可解锁全部 D3D9 PBR、击杀进化特效、瞄具切换、热成像、3D 抛壳、原版枪口火光与独立 WASAPI 音效。
+采用 **「共享特效平台 + 武器本体 VPK」** 分拆结构：武器 VPK 可单独使用（原生外观与音效），搭配共享特效平台解锁全部 D3D9 PBR、击杀进化、瞄具热成像、3D 抛壳与独立 WASAPI 音效。
 
 ---
 
-## 下载中心（点击直链直接下载，无需翻找 Releases）
+## 下载
 
-### ① 共享特效平台（推荐必装 · 全系列共用 1 份）
+### 特效平台
+需前置框架 **Left4Neko (L4N)**，全系列共用 1 份，支持单装或全装武器 VPK。
 
-> 需要前置框架 **Left4Neko (L4N)**。支持单装任意一把武器 VPK，未安装的槽位不受任何影响。
+| 名称 | 版本 | 大小 | 下载 |
+| --- | --- | --- | --- |
+| **Apex 进化皮肤特效平台** | `v1.0.1` | 129 MB | **[ZIP](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/platform-v1.0.1/Kanouaya_Apex_Skin_Platform_v1.0.1.zip)** · [说明](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.0.1) · [SHA-256](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/platform-v1.0.1/Kanouaya_Apex_Skin_Platform_v1.0.1.zip.sha256) |
 
-| 模块 | 最新版本 | 体积 | 直接下载 | 更新说明与校验 |
+### 武器本体 VPK
+
+| 槽位 | 名称 | 版本 | 大小 | 下载 |
 | --- | --- | --- | --- | --- |
-| **[Kanouaya] Apex 进化皮肤特效平台** | `v1.0.1` | 129 MB | **[点击下载 ZIP](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/platform-v1.0.1/Kanouaya_Apex_Skin_Platform_v1.0.1.zip)** | [查看 v1.0.1 说明](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.0.1) · [SHA-256](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/platform-v1.0.1/Kanouaya_Apex_Skin_Platform_v1.0.1.zip.sha256) |
+| AK-47 | **Apex 平行步枪 · 最高段位**（4 款换色） | `v1.0.0` | 43.3 MB | **[VPK](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/flatline-v1.0.0/kanouaya_flatline_toptier.vpk)** · [说明](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v1.0.0) · [SHA-256](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/flatline-v1.0.0/kanouaya_flatline_toptier.vpk.sha256) |
+| 消音 SMG | **Apex R-99 · 派对终结者 / 击杀快乐** | `v1.0.0` | 34.0 MB | **[VPK](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/r99-v1.0.0/kanouaya_r99_partystarter.vpk)** · [说明](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/r99-v1.0.0) · [SHA-256](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/r99-v1.0.0/kanouaya_r99_partystarter.vpk.sha256) |
 
-### ② 武器本体 VPK（按枪械分类 · 可单装或全装）
-
-| 分类 / 替换槽位 | 皮肤名称 | 最新版本 | 体积 | 直接下载 | 版本详情 |
-| --- | --- | --- | --- | --- | --- |
-| **突击步枪** · AK-47 | **Apex 平行步枪 · 最高段位**（含 4 款换色） | `v1.0.0` | 43.3 MB | **[点击下载 VPK](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/flatline-v1.0.0/kanouaya_flatline_toptier.vpk)** | [查看详情](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v1.0.0) · [SHA-256](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/flatline-v1.0.0/kanouaya_flatline_toptier.vpk.sha256) |
-| **冲锋枪** · 消音 SMG | **Apex R-99 · 派对终结者 / 击杀快乐** | `v1.0.0` | 34.0 MB | **[点击下载 VPK](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/r99-v1.0.0/kanouaya_r99_partystarter.vpk)** | [查看详情](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/r99-v1.0.0) · [SHA-256](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/download/r99-v1.0.0/kanouaya_r99_partystarter.vpk.sha256) |
-
-<details>
-<summary>历史版本与 Releases 命名说明（点击展开）</summary>
-
-所有历史版本均保留在 [Releases 列表](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases) 中，并按前缀区分：
-- `[特效平台]`：当前最新共享特效平台（标注为 `Latest`）
-- `[武器本体 · 枪械分类]`：各武器独立 VPK 发行包
-- `[旧版归档]`：已被新版替代的历史版本，仅作回退留档
-
-</details>
+历史版本见 [Releases](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases)。
 
 ---
 
