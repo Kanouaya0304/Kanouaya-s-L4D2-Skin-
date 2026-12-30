@@ -18,6 +18,7 @@ typedef struct {
     LytTiming rows[6], settled[6];
     uint64_t ranks[6];
     unsigned rank_delta;
+    bool r99;
 } LytTrack;
 
 static const char *lyt_row(const char *s, unsigned row, char out[128])
@@ -92,35 +93,43 @@ static bool lyt_consume_sound(LytSounds *s, unsigned type, uint64_t now)
     return false;
 }
 
-static unsigned lyt_special(const char *line, const char *name)
+static unsigned lyt_special_for(const char *line, const char *name, bool r99)
 {
     size_t n = strlen(name);
     if (strncmp(line, name, n) || strncmp(line+n, "  ", 2)) return false;
     const char *p = line+n+2;
     if (!strncmp(p, "→‖ ", strlen("→‖ "))) p += strlen("→‖ ");
     if (!strncmp(p, "→⊙ ", strlen("→⊙ "))) p += strlen("→⊙ ");
-    const char rifle[] = "︻╦╦═─  ";
-    if (strncmp(p, rifle, sizeof(rifle)-1)) return false;
-    p += sizeof(rifle)-1;
+    // lyt_ems_hud.sp g_sKillType[2] (smg/smg_silenced) vs g_sKillType[3] (rifle/rifle_ak47).
+    const char *icon = r99 ? "⌐╤═─  " : "︻╦╦═─  ";
+    const size_t icon_len = strlen(icon);
+    if (strncmp(p, icon, icon_len)) return false;
+    p += icon_len;
     for (unsigned i = 0; i < 6; ++i)
         if (!strcmp(p, lyt_si_names[i])) return i + 1;
     return false;
 }
 
+static inline unsigned lyt_special(const char *line, const char *name)
+{
+    return lyt_special_for(line, name, false);
+}
+
 // Never spend a rank increment alone. One second scoreboard refresh; allow short
 // packet skew, then wait for native death events before committing any credits.
-static unsigned lyt_sample(LytTrack *t, const LytHud *hud, const char *name, int total, uint64_t now)
+static unsigned lyt_sample_for(LytTrack *t, const LytHud *hud, const char *name, int total, uint64_t now, bool r99)
 {
     if (total >= 0 && strlen(name) >= sizeof(t->name)) total = -1;
     t->fresh_count = t->rank_delta = 0;
     unsigned count = 0;
     while (count < 6 && hud->slot[9+count][0]) ++count;
-    bool reset = total < 0 || !t->name[0] || strcmp(t->name, name) ||
+    bool reset = total < 0 || !t->name[0] || strcmp(t->name, name) || t->r99 != r99 ||
                  now - t->sampled > 1600 || total < t->total;
     if (reset) {
         memset(t, 0, sizeof(*t));
         if (total < 0) return 0;
         strcpy(t->name, name);
+        t->r99 = r99;
     }
     unsigned keep = count < t->used ? count : t->used;
     while (keep) {
@@ -141,7 +150,7 @@ static unsigned lyt_sample(LytTrack *t, const LytHud *hud, const char *name, int
     }
     if (!reset && t->shot && now - t->shot <= 650) {
         for (unsigned i = keep; i < count; ++i) {
-            const unsigned type = lyt_special(hud->slot[9+i], name);
+            const unsigned type = lyt_special_for(hud->slot[9+i], name, r99);
             if (!type || t->pending >= 6) continue;
             t->rows[t->pending]=(LytTiming){.feed=now,.type=type};
             t->fresh[t->fresh_count++] = type;
@@ -176,6 +185,11 @@ static unsigned lyt_sample(LytTrack *t, const LytHud *hud, const char *name, int
         memmove(t->rows,t->rows+credits,t->pending*sizeof(*t->rows));
     }
     return credits;
+}
+
+static inline unsigned lyt_sample(LytTrack *t, const LytHud *hud, const char *name, int total, uint64_t now)
+{
+    return lyt_sample_for(t, hud, name, total, now, false);
 }
 // Pending rows form a FIFO. Include this sample's credits until their sounds
 // have been dispatched; a failed enqueue can still fall back at settlement.

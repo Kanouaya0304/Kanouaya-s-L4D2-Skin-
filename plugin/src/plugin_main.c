@@ -2211,7 +2211,7 @@ static void lyt_tick(GameContext game, bool active, bool clip_shot)
         log_line("LYT HUD matched local_special=%d", total);
     }
     const int old = lyt.track.total;
-    unsigned added = lyt_sample(&lyt.track, &hud, info.sdk.name, total, now);
+    unsigned added = lyt_sample_for(&lyt.track, &hud, info.sdk.name, total, now, active_r99);
     unsigned sent = 0;
     for (unsigned i = 0; i < lyt.track.fresh_count; ++i) {
         lyt.settled_feed[lyt.track.fresh[i]]=0;
@@ -2328,15 +2328,17 @@ static void SDK_THISCALL fire_event(void *self, void *event)
     if (!strcmp(name, "weapon_fire")) {
         // Last round and auto-reload may arrive in the same frame. Count it
         // for pre-reload clip reconstruction only; leave Fire to the engine.
-        if (game.holding_r99 && get_int(event,"userid",0)==local_user &&
-            game.active_weapon == plugin.recoil_weapon && plugin.shots_since_tick < 16) {
+        if (game.holding_r99 && get_int(event,"userid",0)==local_user) {
             GetString get_string = METHOD(GetString,event,EVENT_GetString);
             const char *w = get_string ? get_string(event,"weapon","") : "";
             if (w && (!*w || !_stricmp(w,"smg_silenced") || !_stricmp(w,"weapon_smg_silenced"))) {
-                if (lyt.track.name[0] && *w) lyt.track.shot = GetTickCount64();
-                ++plugin.shots_since_tick;
-                if (!game.dead && !game.incap && !plugin.map_transitioning)
-                    trigger_recoil_once(GetTickCount64());
+                if (lyt.track.name[0] && *w && !game.dead && !game.incap && !plugin.map_transitioning)
+                    lyt.track.shot = GetTickCount64();
+                if (game.active_weapon == plugin.recoil_weapon && plugin.shots_since_tick < 16) {
+                    ++plugin.shots_since_tick;
+                    if (!game.dead && !game.incap && !plugin.map_transitioning)
+                        trigger_recoil_once(GetTickCount64());
+                }
             }
         }
         if (get_int(event, "userid", 0) == local_user && game.holding_ak47 &&

@@ -1923,6 +1923,25 @@ static void test_lyt(void)
     assert(lyt_rank(&h,"玩家")==-1);
     strcpy(h.slot[4], "名字\nB\n ");
     assert(lyt_special("玩家  →‖ →⊙ ︻╦╦═─  Charger","玩家"));
+    assert(!lyt_special("玩家  ⌐╤═─  Charger","玩家"));
+    assert(lyt_special_for("玩家  ⌐╤═─  Smoker","玩家",true)==1);
+    assert(lyt_special_for("玩家  →‖ →⊙ ⌐╤═─  Charger","玩家",true)==6);
+    assert(!lyt_special_for("玩家  ︻╦╦═─  Charger","玩家",true));
+    assert(!lyt_special_for("玩家  ⌐╤═─  Tank","玩家",true));
+    {
+        LytHud rh = {.slot = {[1]="特感\n10\n 3",[2]="丧尸\n1\n2",[3]="友伤\n0\n0",
+                              [4]="名字\nB\n ",[8]=" \n \n玩家"}};
+        LytTrack rt = {0};
+        assert(!lyt_sample_for(&rt,&rh,"玩家",3,500,true));
+        rt.shot = 600;
+        strcpy(rh.slot[9],"玩家  ⌐╤═─  Hunter");
+        strcpy(rh.slot[10],"玩家  →⊙ ⌐╤═─  Smoker");
+        assert(!lyt_sample_for(&rt,&rh,"玩家",3,700,true) && rt.pending==2 && rt.fresh_count==2);
+        assert(lyt_sample_for(&rt,&rh,"玩家",5,1500,true)==2);
+        /* Switching weapon mode resets LYT track so rifle feed cannot cross-credit R-99. */
+        strcpy(rh.slot[11],"玩家  ︻╦╦═─  Jockey");
+        assert(!lyt_sample_for(&rt,&rh,"玩家",6,1600,false) && !rt.r99 && !rt.pending);
+    }
     assert(!lyt_special("玩家  ︻╦╦═─  Tank","玩家"));
     assert(!lyt_special("玩家  ︻╦╦═─  Witch","玩家"));
     assert(!lyt_special("玩家  ︻╦╦═─  Infected","玩家"));
