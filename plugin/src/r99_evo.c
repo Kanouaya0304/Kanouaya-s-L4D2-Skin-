@@ -6,11 +6,7 @@
 
 _Static_assert(R99_EVO_PANEL_COUNT == R99_PANEL_COUNT, "R-99 panel count");
 
-typedef struct {
-    float t[3];
-    float q[4];
-    float s[3];
-} PanelTRS;
+typedef R99PanelTRS PanelTRS;
 
 static float clampf(float x, float lo, float hi)
 {
@@ -172,6 +168,22 @@ static PanelTRS blend_trs(PanelTRS a, PanelTRS b, float u)
 
 static const float r99_emissive_base[4] = {0.0f, 1.0f, 2.0f, 6.0f};
 
+static PanelTRS panel_pose(const R99PanelState *p, unsigned i)
+{
+    if (!p) return identity_trs();
+    const unsigned stage = p->stage <= EVO_MAX_STAGE ? p->stage : 0;
+    PanelTRS cur = sample_idle_stage(stage, i, p->idle_time, NULL);
+    if (p->tr_kind >= 0)
+        cur = compose_additive(cur, sample_transition(p->tr_kind, i, p->tr_time, NULL));
+    if (p->blend_elapsed < p->blend_duration && p->blend_from_stage != stage) {
+        PanelTRS prev = p->blend_from_stage > stage ? p->retract_from[i]
+                      : sample_idle_stage(p->blend_from_stage, i, p->idle_time, NULL);
+        if (p->blend_elapsed <= 0.f) return prev;
+        cur = blend_trs(prev, cur, smooth01(p->blend_elapsed / p->blend_duration));
+    }
+    return cur;
+}
+
 void r99_panel_reset(R99PanelState *p, unsigned stage)
 {
     if (!p) return;
@@ -194,6 +206,10 @@ void r99_panel_on_stage(R99PanelState *p, unsigned old_stage, unsigned new_stage
     if (!p) return;
     if (old_stage > EVO_MAX_STAGE) old_stage = EVO_MAX_STAGE;
     if (new_stage > EVO_MAX_STAGE) new_stage = EVO_MAX_STAGE;
+    // Snapshot the actual animated pose, even mid-promotion or mid-retraction.
+    if (new_stage < old_stage)
+        for (unsigned i=0; i<R99_PANEL_COUNT; ++i)
+            p->retract_from[i] = panel_pose(p, i);
     p->stage = new_stage;
     p->emissive_cur = r99_emissive_base[new_stage];
     if (new_stage == old_stage) return;
@@ -290,20 +306,8 @@ static void trs_to_3x4(const float bind_pos[3], const float bind_quat[4],
 void r99_panel_eval_local(const R99PanelState *p, float out_local[R99_EVO_PANEL_COUNT][3][4])
 {
     if (!out_local) return;
-    const unsigned stage = p ? (p->stage <= EVO_MAX_STAGE ? p->stage : EVO_MAX_STAGE) : 0u;
-    const bool blending = p && p->blend_elapsed < p->blend_duration && p->blend_from_stage != stage;
-    const float blend_u = blending ? smooth01(p->blend_elapsed / p->blend_duration) : 1.0f;
-
     for (unsigned i = 0; i < R99_PANEL_COUNT; ++i) {
-        PanelTRS cur = p ? sample_idle_stage(stage, i, p->idle_time, NULL) : identity_trs();
-        if (p && p->tr_kind >= 0) {
-            PanelTRS tr = sample_transition(p->tr_kind, i, p->tr_time, NULL);
-            cur = compose_additive(cur, tr);
-        }
-        if (blending) {
-            PanelTRS prev = sample_idle_stage(p->blend_from_stage, i, p->idle_time, NULL);
-            cur = blend_trs(prev, cur, blend_u);
-        }
+        PanelTRS cur = panel_pose(p, i);
         trs_to_3x4(r99_panel_bind_pos[i], r99_panel_bind_quat[i], cur, out_local[i]);
     }
 }

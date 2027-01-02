@@ -2724,10 +2724,10 @@ static void assert_bone_vertices(const VfxVertex *vertices, unsigned count)
     for (unsigned i = 0; i < PORTS; ++i) {
         const VfxVertex *quad = vertices + 6 * i;
         const float (*bone)[4] = captured_draw_bones[80 - 3 * i];
-        // Attachment local t=(1,2,3), with the glow center displaced -0.20 along local X=-Z_bone.
+        // Attachment local t=(1,2,3), with glow centered on the attachment origin.
         for (unsigned r = 0; r < 3; ++r)
             near((quad[0].pos[r] + quad[5].pos[r]) * 0.5f,
-                 bone[r][0] + 2 * bone[r][1] + 3.2f * bone[r][2] + bone[r][3], 1e-5);
+                 bone[r][0] + 2 * bone[r][1] + 3.0f * bone[r][2] + bone[r][3], 1e-5);
     }
 }
 

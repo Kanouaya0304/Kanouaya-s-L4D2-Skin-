@@ -10,11 +10,16 @@ Left 4 Dead 2 原创武器模组与 Left4Neko (L4N) 插件皮肤发布仓库（�
 
 | 模块 | 替换武器 / 用途 | 最新版本 | 前置依赖 | 源码 | 下载 |
 | --- | --- | --- | --- | --- | --- |
-| **[Kanouaya] Apex 进化皮肤特效平台** | 共享插件 + PBR / WASAPI 资源 | `v1.0.1` | Left4Neko (L4N) | [`plugin/`](./plugin) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.0.1) |
+| **[Kanouaya] Apex 进化皮肤特效平台** | 共享插件 + PBR / WASAPI 资源 | `v1.2.0` | Left4Neko (L4N) | [`plugin/`](./plugin) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.2.0) |
 | **[Kanouaya] Apex 平行步枪 · 最高段位** | AK-47 本体 VPK | `v1.0.0` | 可独立运行；全特效需特效平台 | [`plugin/`](./plugin) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v1.0.0) |
 | **[Kanouaya] Apex R-99 · 派对终结者 / 击杀快乐** | 消音冲锋枪本体 VPK | `v1.0.0` | 可独立运行；全特效需特效平台 | [`plugin/`](./plugin) | [前往 Releases 下载](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/r99-v1.0.0) |
 
 ## 最近更新
+
+### 特效平台 `v1.2.0`（2027-01-02）
+- **平行步枪进化特效全面升级**：新增私有 D3D9 HDR + 实时曝光适应 + Bloom 管线，配合多级 Mip 电弧与双层尾焰烟羽贴图；四款皮肤（最高段位 / 散热器 / 重金属 / 过热）采用独立色板与暗场曲线（0/1 阶暗场自适应、2/3 阶稳态且满级稳态 `+15%`，亮场不变）。
+- **MRT 硬件软粒子深度融合**：1P FP16 武器板输出线性深度，消除尾焰、辉光与电弧在枪身边缘的硬切穿模（不支持 MRT 的设备自动回退）。
+- **共享平台模块化与冷启动解耦**：拆离武器注册表与独立运行态，R-99 枪口绘制支持独立冷启动，不再依赖平行步枪资源，完整保留 `v1.0.1` 模型归属隔离保护。
 
 ### 特效平台 `v1.0.1`（2026-12-31）
 - **新增模型归属隔离保护**：按模型头签名实时校验当前挂载与手持武器，不再仅凭槽位或文件名触发接管。
@@ -31,7 +36,7 @@ Left 4 Dead 2 原创武器模组与 Left4Neko (L4N) 插件皮肤发布仓库（�
 
 1. **退出游戏**，在 Steam 库中右键 **Left 4 Dead 2 → 管理 → 浏览本地文件**，打开游戏根目录（与 `left4dead2.exe` 同级）。
 2. **安装共享特效平台（所有 Apex 进化皮肤共用这 1 份）**：
-   - 从 [`platform-v1.0.1`](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.0.1) 下载 `Kanouaya_Apex_Skin_Platform_v1.0.1.zip` 并解压；
+   - 从 [`platform-v1.2.0`](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/platform-v1.2.0) 下载 `Kanouaya_Apex_Skin_Platform_v1.2.0.zip` 并解压；
    - 将解压出的 `bin` 文件夹拖入游戏根目录合并覆盖（**不要拖进子目录 `left4dead2/` 里面**）。
 3. **安装想要的武器本体 VPK（可单装，也可全装）**：
    - 从 [`flatline-v1.0.0`](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/flatline-v1.0.0) 下载 `kanouaya_flatline_toptier.vpk`，和/或从 [`r99-v1.0.0`](https://github.com/Kanouaya0304/Kanouaya-s-L4D2-Skin-/releases/tag/r99-v1.0.0) 下载 `kanouaya_r99_partystarter.vpk`；
@@ -56,7 +61,7 @@ Left 4 Dead 2 原创武器模组与 Left4Neko (L4N) 插件皮肤发布仓库（�
 ![Apex Flatline Top Tier Cover](./assets/flatline_toptier_cover.jpg)
 
 - **四款换色 + 随机换色**：内置 **最高段位 / 散热器 / 重金属 / 过热**，自动记住选择，本机视角下同款队友武器与地面掉落同步换色。
-- **进化特效与散热片动画**：0–3 阶击杀进化电流/尾焰特效与散热片机械展开，积分、满阶特效与亮度均可在 L4N 菜单调节。
+- **进化特效、HDR/Bloom 与硬件软粒子（`v1.2.0` 升级）**：0–3 阶击杀进化电流/尾焰特效与散热片机械展开，新增私有 D3D9 HDR 曝光适应、Bloom 与 MRT 硬件软粒子融合，积分、满阶特效与亮度均可在 L4N 菜单调节。
 - **枪口火光、3D 抛壳与持枪优化（`v1.0.0` 新增）**：按 Apex 原版 `wpn_muzzleflash_assault_FP` 算子还原步枪枪口火光，保留原版 3D 突击步枪 PBR 弹壳抛壳，并优化第一人称左手持枪贴合度（兼容原版及细手角色）。
 - **瞄具、动作与音频**：机瞄 / 1x 红点 / 2x 格斗家切换（默认 `Mouse5` 开镜、`Mouse4` 切镜）、跑步/下蹲/滑铲持枪动画、实时弹药显示、独立 WASAPI 枪声/进化音效与 Apex 武器 HUD 图标。
 

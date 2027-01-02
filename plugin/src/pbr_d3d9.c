@@ -311,6 +311,7 @@ static void r99_threat_end(IDirect3DDevice9 *dev)
 
 static void pbr_drop_targets(void)
 {
+    if(!R99_PACK) flsoft_release();
     r99_history_drop(&bm.history);
     r99_threat_drop(&bm.threat,false);
     RELEASE(IDirect3DSurface9,bm.rt);
@@ -1037,6 +1038,34 @@ static HRESULT pbr_upload_r99_hcog_lens(IDirect3DDevice9 *dev)
     return IDirect3DIndexBuffer9_Unlock(bm.hcog_lens_ib);
 }
 
+static HRESULT pbr_upload_flatline_optic_lens(IDirect3DDevice9 *dev)
+{
+    // 1P Flatline reticle quads (bound to def_front_top = KMAT bone 1):
+    // [0..3]: 1x HCOG centered on ads_sight_calibs[1] (-0.041, 5.9215657, 6.90) with R-99's exact +-0.246616069 quad size.
+    // [4..7]: 2x Bruiser exact vm_sight_hcog_2x quad (v=0 top, v=1 bottom).
+    static const KMATVertex verts[8]={
+        {{-0.287616069f,6.168181769f,6.90f},{0,0,-1},{0,0},{1,0,0,1},{0,0},{0,0,0,0},{1,0}},
+        {{+0.205616069f,6.168181769f,6.90f},{0,0,-1},{1,0},{1,0,0,1},{1,0},{0,0,0,0},{1,0}},
+        {{+0.205616069f,5.674949631f,6.90f},{0,0,-1},{1,1},{1,0,0,1},{1,1},{0,0,0,0},{1,0}},
+        {{-0.287616069f,5.674949631f,6.90f},{0,0,-1},{0,1},{1,0,0,1},{0,1},{0,0,0,0},{1,0}},
+        {{-0.509500000f,6.840970000f,6.88f},{0,0,-1},{0,0},{1,0,0,1},{0,0},{0,0,0,0},{1,0}},
+        {{+0.509500000f,6.840970000f,6.88f},{0,0,-1},{1,0},{1,0,0,1},{1,0},{0,0,0,0},{1,0}},
+        {{+0.509500000f,5.821960000f,6.88f},{0,0,-1},{1,1},{1,0,0,1},{1,1},{0,0,0,0},{1,0}},
+        {{-0.509500000f,5.821960000f,6.88f},{0,0,-1},{0,1},{1,0,0,1},{0,1},{0,0,0,0},{1,0}},
+    };
+    static const UINT idx[12]={0,1,2,0,2,3, 4,5,6,4,6,7};
+    HRESULT hr;
+    void *data;
+    TRY(DEVICE(CreateVertexBuffer,sizeof(verts),D3DUSAGE_WRITEONLY,0,D3DPOOL_DEFAULT,&bm.hcog_lens_vb,NULL));
+    TRY(IDirect3DVertexBuffer9_Lock(bm.hcog_lens_vb,0,sizeof(verts),&data,0));
+    memcpy(data,verts,sizeof(verts));
+    TRY(IDirect3DVertexBuffer9_Unlock(bm.hcog_lens_vb));
+    TRY(DEVICE(CreateIndexBuffer,sizeof(idx),D3DUSAGE_WRITEONLY,D3DFMT_INDEX32,D3DPOOL_DEFAULT,&bm.hcog_lens_ib,NULL));
+    TRY(IDirect3DIndexBuffer9_Lock(bm.hcog_lens_ib,0,sizeof(idx),&data,0));
+    memcpy(data,idx,sizeof(idx));
+    return IDirect3DIndexBuffer9_Unlock(bm.hcog_lens_ib);
+}
+
 static HRESULT pbr_upload_r99_ammo(IDirect3DDevice9 *dev)
 {
     return pbr_upload_counter(dev,r99_ammo_verts,sizeof(r99_ammo_verts),r99_ammo_idx,sizeof(r99_ammo_idx),
@@ -1183,7 +1212,8 @@ static HRESULT pbr_upload(IDirect3DDevice9 *dev)
         TRY(pbr_upload_r99_ammo(dev));
         TRY(pbr_upload_shell_eject(dev));
         TRY(pbr_upload_r99_hcog_lens(dev));
-        TRY(DEVICE(CreatePixelShader,(const DWORD*)r99_lens_ps,&bm.lens_ps));
+        (void)r99_lens_ps;
+        TRY(DEVICE(CreatePixelShader,(const DWORD*)optic_lens_ps30,&bm.lens_ps));
         if(bm.has_cro) {
             TRY(DEVICE(CreatePixelShader,(const DWORD*)r99_cro_lens_ps30,&bm.cro_lens_ps));
             TRY(DEVICE(CreateTexture,1,1,1,0,D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&bm.threat.empty_tex,NULL));
@@ -1203,6 +1233,8 @@ static HRESULT pbr_upload(IDirect3DDevice9 *dev)
     }
     TRY(pbr_upload_ammo(dev));
     TRY(pbr_upload_shell_eject(dev));
+    TRY(pbr_upload_flatline_optic_lens(dev));
+    TRY(DEVICE(CreatePixelShader,(const DWORD*)optic_lens_ps30,&bm.lens_ps));
     // The optional world programs must never prevent a viewmodel upload.
     bool compatible=bm.header.version==3 && bm.header.bone_count==22;
     for(unsigned k=0;compatible && k<22;k++)
@@ -1578,23 +1610,25 @@ static HRESULT r99_parts(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,bool re
     TRY(DEVICE(SetRenderState,D3DRS_ZWRITEENABLE,FALSE));
     TRY(pbr_sampler(dev,0,bm.textures[14],1,false));
     TRY(DEVICE(SetPixelShader,bm.lens_ps));
+    static const float mode1x[4]={0,0,0,0};
+    TRY(DEVICE(SetPixelShaderConstantF,0,mode1x,1));
     return r99_draw_mesh(dev,8);
 }
 
-static HRESULT pbr_parts(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,bool resolve,
+static HRESULT pbr_parts(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,bool resolve,bool depth,
                          const PBROverrideEnv *e,bool live,const VfxFrameSnapshot *snap)
 {
     HRESULT hr;
     if(R99_PACK) return r99_parts(dev,s,resolve,e,live,snap);
-    TRY(DEVICE(SetVertexShader,bm.vs[resolve]));
+    TRY(DEVICE(SetVertexShader,depth?flsoft.vs:bm.vs[resolve]));
     UINT skin=s->skin_variant<bm.stats.skin_count?s->skin_variant:0;
-    // rt03 main and piston have rate zero: E * exp(-rate * ln E) = E.
+    // All four Flatline main and piston materials default to rate zero: E * exp(-rate * ln E) = E.
     // Only c3.rgb feeds both glow paths; leave surface lighting and resolve alone.
-    const float exposure=live && !s->world && s->skin_variant==0 &&
+    const float exposure=live && !s->world && s->skin_variant<bm.stats.skin_count &&
         isfinite(s->vm_camera_scale) && s->vm_camera_scale>0.f ? s->vm_camera_scale : 1.f;
     const PBRSurface *surface=&pbr_surfaces[skin];
     if(!resolve) TRY(pbr_bind_surface(dev,s,e,surface,skin,live));
-    TRY(DEVICE(SetPixelShader,s->world ? bm.world_ps[skin!=0] : (skin&&!resolve?bm.variant_ps:bm.ps[resolve])));
+    TRY(DEVICE(SetPixelShader,depth ? flsoft.body[skin!=0] : s->world ? bm.world_ps[skin!=0] : (skin&&!resolve?bm.variant_ps:bm.ps[resolve])));
     if(skin&&!resolve) TRY(pbr_sampler(dev,11,bm.textures[PBR_RAMP],1,false));
     UINT bound=0, bound_direction=0;
     for(UINT i=0;i<(s->draw_iron_sight?5u:3u);i++) {
@@ -1640,7 +1674,7 @@ static HRESULT pbr_parts(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,bool re
     if(!s->draw_iron_sight && s->optic>=1 && s->optic<=2 && bm.header.version>=3) {
         PBRMesh *frame=&bm.parts[8+s->optic];
         if(!resolve) {
-            TRY(DEVICE(SetPixelShader,bm.ps[0]));
+            TRY(DEVICE(SetPixelShader,depth?flsoft.body[0]:bm.ps[0]));
             for(UINT j=0;j<5;j++)
                 TRY(DEVICE(SetTexture,j,bm.textures[PBR_OPTICS+5*(s->optic-1)+j]));
             TRY(pbr_bind_surface(dev,s,e,&pbr_optic,0,live));
@@ -2389,18 +2423,22 @@ static HRESULT r99_history_draw(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,
     return S_OK;
 }
 
-static HRESULT r99_draw_hcog_lens(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,const PBROverrideEnv *e)
+static HRESULT pbr_draw_optic_lens(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,const PBROverrideEnv *e)
 {
-    if(!bm.lens_ps || !bm.hcog_lens_vb || !bm.hcog_lens_ib || !bm.textures[14]) return S_OK;
+    if(!bm.lens_ps || !bm.hcog_lens_vb || !bm.hcog_lens_ib) return S_OK;
+    const unsigned bone_slot=R99_PACK?0u:1u;
+    if(s->bone_count<=bone_slot) return S_OK;
+    const bool is_2x=!R99_PACK && s->optic==2;
     HRESULT hr;
     static const float zero[4]={0};
+    const float mode[4]={is_2x?1.f:0.f,0,0,0};
     TRY(DEVICE(SetVertexDeclaration,bm.layout));
     TRY(DEVICE(SetVertexShader,bm.vs[0]));
     TRY(DEVICE(SetPixelShader,bm.lens_ps));
     TRY(DEVICE(SetVertexShaderConstantF,8,e->vp,4));
-    TRY(DEVICE(SetVertexShaderConstantF,12,zero,1));
-    TRY(DEVICE(SetVertexShaderConstantF,16,s->bones[0][0],3));
-    TRY(pbr_sampler(dev,0,bm.textures[14],1,true));
+    if(R99_PACK) TRY(DEVICE(SetVertexShaderConstantF,12,zero,1));
+    TRY(DEVICE(SetVertexShaderConstantF,16,s->bones[bone_slot][0],3));
+    TRY(DEVICE(SetPixelShaderConstantF,0,mode,1));
     TRY(DEVICE(SetRenderState,D3DRS_ZENABLE,TRUE));
     TRY(DEVICE(SetRenderState,D3DRS_ZFUNC,D3DCMP_LESSEQUAL));
     TRY(DEVICE(SetRenderState,D3DRS_ZWRITEENABLE,FALSE));
@@ -2415,7 +2453,7 @@ static HRESULT r99_draw_hcog_lens(IDirect3DDevice9 *dev,const PBRFrameSnapshot *
     TRY(DEVICE(SetRenderState,D3DRS_DESTBLEND,D3DBLEND_INVSRCALPHA));
     TRY(DEVICE(SetStreamSource,0,bm.hcog_lens_vb,0,sizeof(KMATVertex)));
     TRY(DEVICE(SetIndices,bm.hcog_lens_ib));
-    hr=DEVICE(DrawIndexedPrimitive,D3DPT_TRIANGLELIST,0,0,4,0,2);
+    hr=DEVICE(DrawIndexedPrimitive,D3DPT_TRIANGLELIST,0,0,is_2x?8:4,is_2x?6:0,2);
     HRESULT blend=DEVICE(SetRenderState,D3DRS_ALPHABLENDENABLE,FALSE);
     return FAILED(hr)?hr:blend;
 }
@@ -2480,7 +2518,7 @@ static HRESULT pbr_draw(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,PBRHost 
     TRY(pbr_base_states(dev));
     if(s->world) {
         TRY(DEVICE(SetRenderState,D3DRS_SRGBWRITEENABLE,TRUE));
-    } else TRY(DEVICE(Clear,0,NULL,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER|(R99_PACK?D3DCLEAR_STENCIL:0),0,1,0));
+    }
     TRY(DEVICE(SetVertexDeclaration,bm.layout));
     TRY(DEVICE(SetStreamSourceFreq,0,1));
     TRY(DEVICE(SetVertexShaderConstantF,8,e->vp,4));
@@ -2496,7 +2534,28 @@ static HRESULT pbr_draw(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,PBRHost 
     if(!R99_PACK) for(UINT i=0;i<7;i++) TRY(pbr_sampler(dev,i,bm.textures[i+(i>=5)],i==0||i==3||i==4||i==5,false));
     TRY(pbr_sampler(dev,9,h->cube?h->cube:bm.textures[8],h->cube_srgb,false));
     TRY(pbr_sampler(dev,10,bm.textures[8],0,false));
-    TRY(pbr_parts(dev,s,false,e,live_mode,snap));
+    const bool depth=!R99_PACK && !s->world && snap && !snap->material_only &&
+        brightness_scale(snap->has_vfx_bright,snap->vfx_bright_scale)>.001f &&
+        flsoft_begin(dev,plate.Width,plate.Height,bm.compact);
+    if(depth) {
+        // Clear both targets together. Always detach RT1 even on early shader/draw failure.
+        hr=DEVICE(Clear,0,NULL,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0,1,0);
+        if(SUCCEEDED(hr)) hr=pbr_parts(dev,s,false,true,e,live_mode,snap);
+        HRESULT detach=DEVICE(SetRenderTarget,1,NULL);
+        if(FAILED(detach)) return detach;
+        if(SUCCEEDED(hr)) {
+            flsoft.viewport=h->vp;
+            memcpy(flsoft.vp,e->vp,sizeof(flsoft.vp));
+            flsoft.ready=true;
+        } else {
+            flsoft_disable();
+            TRY(DEVICE(SetViewport,&plate));
+        }
+    }
+    if(!depth || !flsoft.ready) {
+        if(!s->world) TRY(DEVICE(Clear,0,NULL,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER|(R99_PACK?D3DCLEAR_STENCIL:0),0,1,0));
+        TRY(pbr_parts(dev,s,false,false,e,live_mode,snap));
+    }
     if(s->world) return R99_PACK?r99_layers(dev,s,e,live_mode,snap):S_OK;
     // The FP16 resolve below uses display.x. c30 is a direct-light scale,
     // not t61. Do not multiply transparent radiance by an unrelated gain.
@@ -2526,11 +2585,12 @@ static HRESULT pbr_draw(IDirect3DDevice9 *dev,const PBRFrameSnapshot *s,PBRHost 
     const float bloom_scale=pbr_clamp(vb,0,R99_PACK?1.f:1.6f);
     float params[3][4]={{resolve_exposure,1,x,y},{.50f*bloom_scale,1.25f,1.25f,1.07f},{(float)h->vp.X,(float)h->vp.Y,x,y}};
     TRY(DEVICE(SetPixelShaderConstantF,0,params[0],3));
-    TRY(pbr_parts(dev,s,true,e,live_mode,snap));
+    TRY(pbr_parts(dev,s,true,false,e,live_mode,snap));
     if(cro_takeover) TRY(DEVICE(SetRenderState,D3DRS_ZWRITEENABLE,FALSE));
     if(R99_PACK && snap && r99_skin(s) && vb>0) TRY(r99_resolve_extensions(dev,snap));
     if(cro_takeover) TRY(r99_draw_cro_lens(dev,s,h,snap));
-    else if(R99_PACK && !s->world && s->optic==1) TRY(r99_draw_hcog_lens(dev,s,e));
+    else if(!s->world && (R99_PACK ? s->optic==1 : (!s->draw_iron_sight && (s->optic==1 || s->optic==2))))
+        TRY(pbr_draw_optic_lens(dev,s,e));
     if(R99_PACK) {
         TRY(r99_layers(dev,s,e,live_mode,snap));
         return pbr_draw_shell_eject(dev,s,e,sizeof(r99_shell_eject_indices)/sizeof(WORD)/3);
@@ -2614,6 +2674,12 @@ static long render_r99_frame(IDirect3DDevice9 *dev,const VfxFrameSnapshot *snap)
     long result=render_pack(dev,&snap->pbr,snap->view,snap->projection,NULL,snap);
     active_pack=&flatline_pbr;
     return result;
+}
+
+static long render_flatline_frame(IDirect3DDevice9 *dev,const VfxFrameSnapshot *snap)
+{
+    active_pack=&flatline_pbr;
+    return render_pack(dev,&snap->pbr,snap->view,snap->projection,NULL,snap);
 }
 
 long pbr_d3d9_render_override(void *device,const PBRFrameSnapshot *s,const float *view,

@@ -105,11 +105,12 @@ def generate(check, bins):
                             ('r99_rt01_hex_ps30','r99_rt01_fx_ps30','ps_3_0'),
                             ('r99_ammo_ps30', 'r99_ammo_ps30', 'ps_3_0'),
                             ('r99_cro_lens_ps30', 'r99_cro_lens_ps30', 'ps_3_0'),
+                            ('optic_lens_ps30', 'optic_lens_ps30', 'ps_3_0'),
                             ('r99_fx_sprite_ps30','r99_fx_sprite_ps30','ps_3_0')]:
         prefix='#define R99_BODY 1\n'+macros(False)
         if key=='r99_world_ps30': prefix+='#define WORLD_PASS 1\n'
         if src=='r99_glitch_ps30': prefix='#define R99_CUTOUT %d\n'%int('cutout' in key)
-        if src in ('r99_fx_sprite_ps30','r99_ammo_ps30','r99_cro_lens_ps30'): prefix=''
+        if src in ('r99_fx_sprite_ps30','r99_ammo_ps30','r99_cro_lens_ps30','optic_lens_ps30'): prefix=''
         source=(W/(src+'.hlsl')).read_bytes()
         if key=='r99_glitch_trans_rt_ps30':
             if source.count(b'tex2D(maskTex,uv+warp)')!=1:
@@ -127,7 +128,26 @@ def generate(check, bins):
             if bins: (bins/(compact+'.bin')).write_bytes(data)
             print(compact,len(data))
             out+=array(compact,data)
-    for name,code in [('pbr_surfaces.h',header),('pbr_shaders_cso.h',out+'#endif\n')]:
+    # Keep the normal renderer and R99 bytecode independent of optional MRT support.
+    soft='#pragma once\n'
+    tag=b'#define FL_PLUME_DEPTH 1\n'
+    soft+=array('fl_depth_vs',strict_compile('vs_3_0',tag+(W/'pbr_skin_vs30.hlsl').read_bytes()))
+    for compact in (0,1):
+        for variant in (0,1):
+            prefix=tag+macros(variant).encode()+(b'#define PBR_A8L8 1\n' if compact else b'')
+            soft+=array(f'fl_depth_ps_{compact}_{variant}',strict_compile('ps_3_0',prefix+(W/'pbr_surface_ps30.hlsl').read_bytes()))
+    soft+=array('fl_soft_ps',strict_compile('ps_3_0',(W/'flatline_plume_soft_ps30.hlsl').read_bytes()))
+    soft+=array('fl_soft_glow_ps',strict_compile('ps_3_0',(W/'flatline_glow_soft_ps30.hlsl').read_bytes()))
+    soft+=array('fl_shell_ps',strict_compile('ps_3_0',(W/'flatline_shell_ps30.hlsl').read_bytes()))
+    electric=(W/'flatline_electric_ps30.hlsl').read_bytes()
+    soft+=array('fl_electric_ps',strict_compile('ps_3_0',electric))
+    soft+=array('fl_electric_depth_ps',strict_compile('ps_3_0',b'#define FL_ARC_DEPTH 1\n'+electric))
+    for prefix,source,tag,count in [('flpost','fl_hdr_post','STEP',8),('flcard','fl_hdr_card','CARD',4)]:
+        for i in range(count):
+            soft+=array(f'{prefix}{i}',strict_compile('ps_3_0',f'#define {tag} {i}\n'.encode()+(W/(source+'.hlsl')).read_bytes()))
+    soft+=array('flplume',strict_compile('ps_3_0',b'#define CARD 2\n#define PLUME_LINEAR 1\n'+(W/'fl_hdr_card.hlsl').read_bytes()))
+    soft+=array('flhdrshell',strict_compile('ps_3_0',(W/'fl_hdr_shell.hlsl').read_bytes()))
+    for name,code in [('flatline_soft_cso.h',soft),('pbr_surfaces.h',header),('pbr_shaders_cso.h',out+'#endif\n')]:
         path=W.parent/'src'/name
         if check:
             if path.read_bytes()!=code.encode():
@@ -141,3 +161,4 @@ if __name__=='__main__':
     ap.add_argument('--bins',type=Path)
     args=ap.parse_args()
     generate(args.check,args.bins)
+

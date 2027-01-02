@@ -48,6 +48,9 @@ struct Output {
     float2 flowUV:TEXCOORD4;
     float4 lightAtten:TEXCOORD5;
     float4 exactPoint:TEXCOORD6;
+#ifdef FL_PLUME_DEPTH
+    float linearW:TEXCOORD7;
+#endif
 #ifdef R99_BODY
     float3 bitangent:TEXCOORD7;
 #endif
@@ -63,6 +66,9 @@ Output main(float3 p:POSITION0,float4 ids:BLENDINDICES0,float2 w:BLENDWEIGHT0,fl
     float4 clip=mul(float4(worldPos,1),cViewProj);
     Output o;
     o.clip=clip; o.p=worldPos;
+#ifdef FL_PLUME_DEPTH
+    o.linearW=clip.w;
+#endif
     o.n=skin(float4(n,0),i,j,w);
     o.t=float4(skin(float4(t.xyz,0),i,j,w),t.w);
 #ifdef R99_BODY

@@ -6,7 +6,7 @@ static void test_fx(const FlAudioPack *pack) {
     audio_rt.sound_emit_original=(VtableEntry)native_audio;
     local_filter.recipient=1;
     expected_flags=0; expected_volume=1; forwarded=0;
-    ads_config_indep_gunfire_set(true);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, true);
     fl_test_timeline();
     sync_deploy(&g,true,0);
     emit_test(203,"AK47.Deploy");

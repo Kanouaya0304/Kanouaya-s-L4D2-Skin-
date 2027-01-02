@@ -104,7 +104,13 @@ float4 main(float2 uv:TEXCOORD0,float3 p:TEXCOORD1,float3 N:TEXCOORD2,float4 T:T
 #ifdef R99_BODY
     ,float3 B:TEXCOORD7
 #endif
+#ifdef FL_PLUME_DEPTH
+    ,float linearW:TEXCOORD7, out float4 weaponDepth:COLOR1
+#endif
 ):COLOR0 {
+#ifdef FL_PLUME_DEPTH
+    weaponDepth=float4(linearW,0,0,1);
+#endif
     float3 n=normalize(N);
     float3 t=normalize(T.xyz-n*dot(n,T.xyz));
     // DXIL %768-790: signed slope, not a unit hemisphere reconstructed from RG.

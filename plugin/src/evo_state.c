@@ -24,7 +24,6 @@ static const float flow_rgb_base[4][3] = {
 };
 static const float flow_rgb_peak[3] = {1.65f, 0.95f, 2.20f};
 static const float flow_rgb_encore[3] = {1.85f, 1.25f, 2.05f};
-static const float vent_blend_duration = 0.25f;
 static const float fx_rise = 0.10f;
 static const float fx_duration = 1.05f;
 static const float pi = 3.14159265358979323846f;
@@ -100,24 +99,6 @@ static void sample_vents(const float table[][EVO_VENT_COUNT], unsigned last_fram
         poses[i] = table[f0][i] + (table[f1][i] - table[f0][i]) * fraction;
 }
 
-static void start_vent_blend(EvoState *state)
-{
-    const float remaining = 1.0f - smooth(state->vent_blend_elapsed / vent_blend_duration);
-    if (remaining > 0.0f) {
-        // Preserve the current idle mix if another stage arrives before the blend ends.
-        float previous[EVO_VENT_COUNT], current[EVO_VENT_COUNT];
-        sample_vents(vent_idle_table[state->vent_prev_stage], VENT_IDLE_FRAMES - 1,
-                     state->vent_idle_time, previous);
-        sample_vents(vent_idle_table[state->stage], VENT_IDLE_FRAMES - 1,
-                     state->vent_idle_time, current);
-        for (unsigned i = 0; i < EVO_VENT_COUNT; ++i)
-            state->vent_blend_offset[i] = (previous[i] + state->vent_blend_offset[i] - current[i]) * remaining;
-    } else {
-        memset(state->vent_blend_offset, 0, sizeof(state->vent_blend_offset));
-    }
-    state->vent_prev_stage = state->stage;
-    state->vent_blend_elapsed = 0.0f;
-}
 
 static uint32_t evo_sound_bag_random(EvoSoundBag *bag)
 {
@@ -178,11 +159,9 @@ void evo_reset_score(EvoState *state)
     memcpy(state->emission_rgb, emission_base[0], sizeof(state->emission_rgb));
     memcpy(state->vent_poses, vent_idle_table[0][0], sizeof(state->vent_poses));
     state->vent_idle_time = 0.0f;
+    state->retract_left = 0.f;
     state->vent_kill_elapsed = 0.0f;
     state->vent_kill_active = false;
-    state->vent_prev_stage = 0;
-    state->vent_blend_elapsed = vent_blend_duration;
-    memset(state->vent_blend_offset, 0, sizeof(state->vent_blend_offset));
     memcpy(state->shell_rgb, shell_base[0], sizeof(state->shell_rgb));
     state->flow_strength = state->flow_strength_start = flow_strength_base[0];
     memcpy(state->flow_rgb, flow_rgb_base[0], sizeof(state->flow_rgb));
@@ -242,8 +221,10 @@ void evo_sync_tier_pts(EvoState *state, unsigned tier_pts)
     const uint64_t tier = state->last_tier;
     const unsigned stage = state->start_max || tier >= 5 ? EVO_MAX_STAGE : tier >= 3 ? 2 : tier >= 1 ? 1 : 0;
     if (stage != state->stage) {
-        start_vent_blend(state);
+        state->retract_left = 0.f;
         state->stage = stage;
+        sample_vents(vent_idle_table[stage], VENT_IDLE_FRAMES - 1,
+                     state->vent_idle_time, state->vent_poses);
     }
 }
 
@@ -470,10 +451,17 @@ void evo_trigger_stage_fx(EvoState *state, EvoTrigger trigger)
     state->fx_active = true;
 }
 
+static const float retract_duration = .25f;
+
+void evo_retract_vents(EvoState *state, const float from[EVO_VENT_COUNT])
+{
+    memcpy(state->retract_from, from, sizeof(state->retract_from));
+    memcpy(state->vent_poses, from, sizeof(state->vent_poses));
+    state->retract_left = retract_duration;
+}
+
 static void tick_vents(EvoState *state, float step)
 {
-    // Apex never triggers kill_reactive_layer (ACT_VM_HITCENTER) in-game;
-    // evolution only moves the vents through the 0.25s idle stage blend.
     (void)vent_kill_table;
 
     // The last idle key repeats frame zero, closing 100 intervals at 30 Hz.
@@ -481,17 +469,12 @@ static void tick_vents(EvoState *state, float step)
     state->vent_idle_time = (float)fmod((double)state->vent_idle_time + step, idle_duration);
     sample_vents(vent_idle_table[state->stage], VENT_IDLE_FRAMES - 1,
                  state->vent_idle_time, state->vent_poses);
-    state->vent_blend_elapsed = fminf(state->vent_blend_elapsed + step, vent_blend_duration);
-    if (state->vent_blend_elapsed < vent_blend_duration) {
-        const float remaining = 1.0f - smooth(state->vent_blend_elapsed / vent_blend_duration);
-        float previous[EVO_VENT_COUNT];
-        sample_vents(vent_idle_table[state->vent_prev_stage], VENT_IDLE_FRAMES - 1,
-                     state->vent_idle_time, previous);
-        for (unsigned i = 0; i < EVO_VENT_COUNT; ++i) {
-            const float idle = state->vent_poses[i];
-            state->vent_poses[i] = fminf(fmaxf(idle + (previous[i] + state->vent_blend_offset[i] - idle) *
-                                             remaining, 0.0f), 1.0f);
-        }
+    if (state->retract_left > 0.f) {
+        state->retract_left = fmaxf(0.f, state->retract_left - step);
+        const float u = smooth(1.f - state->retract_left / retract_duration);
+        if (u < 1.f)
+            for (unsigned i=0; i<EVO_VENT_COUNT; ++i)
+                state->vent_poses[i] = state->retract_from[i] + u * (state->vent_poses[i] - state->retract_from[i]);
     }
 }
 

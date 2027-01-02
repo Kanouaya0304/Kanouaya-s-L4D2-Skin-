@@ -7,6 +7,10 @@
 #include <d3d9.h>
 
 #include "ads_state.h"
+#include "weapon_runtime.h"
+#include "weapon_events.h"
+#include "weapon_audio.h"
+#include "plugin_menu.h"
 #include "flatline_audio_wasapi.h"
 #include "evo_state.h"
 #include "r99_evo.h"
@@ -54,7 +58,7 @@ typedef struct {
     SetLocalVectorFn set_origin, set_angles;
 } VtableHook;
 
-enum { MAX_VIEWMODEL_HOOKS = 16, MAX_PENDING_FX = 16, PLUGIN_PATH_SIZE = 1024 };
+enum { MAX_VIEWMODEL_HOOKS = 16, MAX_PENDING_FX = 16 };
 enum { MAX_DRAW_BONES = 256, MAX_BONE_NAME_LEN = 64 };
 typedef enum {
     SOUND_EVO_LVL1_01, SOUND_EVO_LVL1_02,
@@ -129,10 +133,7 @@ typedef struct {
     void *cvar;
     Netvars net;
     ULONGLONG cvar_retry_after;
-    EvoState evo;
-    AdsConfig config;
     AdsState ads;
-    wchar_t config_path[PLUGIN_PATH_SIZE], log_path[PLUGIN_PATH_SIZE];
     VtableHook bootstrap_hook, view_hook, draw_hook, studio_array_hook, studio_array1_hook, vm_hooks[MAX_VIEWMODEL_HOOKS];
     _Atomic(VtableEntry) draw_original, studio_array_original, studio_array1_original;
     GetClientModeFn get_client_mode;
@@ -200,7 +201,8 @@ typedef struct {
     int vm_seq, weapon_clip;
     float punch_angle[3];
     bool has_punch;
-    bool holding_r99, holding_ak47, in_reload, incap, dead;
+    WeaponId weapon_id;
+    bool in_reload, incap, dead;
     bool vm_overlay_reload, vm_overlay_melee, vm_overlay_deploy, shove_pressed;
     float vm_deploy_cycle;
 } GameContext;
@@ -326,23 +328,23 @@ static struct {
     uint32_t muzzle_seed, muzzle_seq;
 } loco_rt;
 
-static EvoWaiting waiting_si;
+static WeaponRuntime runtime;
 
-// Extended INI fields are selected only while processing a slot under the plugin lock.
-static AdsConfig r99_config;
-static wchar_t r99_path[PLUGIN_PATH_SIZE];
-static bool active_r99;
-static AdsConfig *slot_config(bool r99) { return r99 ? &r99_config : &plugin.config; }
+// Preserve neutral motion and late Flatline queue timing while idle.
+// This fallback must never be used as proof of ownership.
+static WeaponId frame_settings(void)
+{
+    return runtime.active == WEAPON_NONE ? WEAPON_FLATLINE : runtime.active;
+}
+
 static void reset_active_ads(void)
 {
-    const bool prev = ads_select_r99(active_r99);
-    ads_reset(&plugin.ads, slot_config(active_r99));
-    ads_select_r99(prev);
+    ads_reset(&plugin.ads, &runtime.weapons[frame_settings()].config);
 }
 
 static void reset_evo_queue(void)
 {
-    waiting_si.count = 0;
+    runtime.weapons[WEAPON_FLATLINE].waiting.count = 0;
     plugin.pending_count = 0;
     evo_rt.evo_deferred_trigger = EVO_TRIGGER_NONE;
 }
@@ -359,11 +361,9 @@ typedef struct {
 
 /* Independent R-99 Party Starter evolution runtime (strictly isolated from Flatline). */
 static struct {
-    EvoState evo;
     R99PanelState panels;
     R99VfxState fx;
     bool fx_trigger;
-    EvoWaiting waiting_si;
     R99PendingFx pending[MAX_PENDING_FX];
     unsigned pending_count;
     EvoTrigger deferred_trigger;
@@ -378,7 +378,7 @@ static void r99_reset_evo_queue(void)
     QueryPerformanceCounter(&stamp);
     r99_evo_rt.fx=(R99VfxState){.run_seed=stamp.LowPart^(unsigned)stamp.HighPart^GetCurrentProcessId()};
     r99_evo_rt.fx_trigger=false;
-    r99_evo_rt.waiting_si.count = 0;
+    runtime.weapons[WEAPON_R99].waiting.count = 0;
     r99_evo_rt.pending_count = 0;
     r99_evo_rt.deferred_trigger = EVO_TRIGGER_NONE;
 }
@@ -425,7 +425,6 @@ static void r99_pick_evo_layers(unsigned stage, unsigned *atk_idx, unsigned *tai
 
 static CRITICAL_SECTION lock;
 static INIT_ONCE lock_once = INIT_ONCE_STATIC_INIT;
-static _Thread_local char hud_menu[8192];
 
 static const char title[] = "Kanouaya的皮肤";
 static const char *const events[] = {
@@ -667,7 +666,7 @@ static void trigger_recoil_once(ULONGLONG now)
     if (!plugin.shoulder && now >= plugin.last_recoil_ms + 40) {
         const uint64_t now_us = shell_clock_us();
         shell_eject_request(&shell_eject_pool, now_us);
-        if (active_r99)
+        if (runtime.active == WEAPON_R99)
             r99_muzzle_request(&r99_muzzle_pool, now_us);
         ads_trigger_recoil(&plugin.ads);
         plugin.last_recoil_ms = now;
@@ -688,7 +687,7 @@ static unsigned r99_skin_count(void)
 
 static unsigned r99_current_skin(void)
 {
-    return r99_config.skin_variant==1 && r99_skin_count()>=2 ? 1u : 0u;
+    return runtime.weapons[WEAPON_R99].config.skin_variant==1 && r99_skin_count()>=2 ? 1u : 0u;
 }
 
 static _Atomic unsigned world_diag;
@@ -748,18 +747,12 @@ static void clear_world(void)
 }
 
 static bool verbose_log;
-static bool save_config(void);
 static void init_config(void)
 {
     if (plugin.configured)
         return;
     plugin.configured = true;
-    ads_select_r99(true);
-    ads_config_defaults(&r99_config);
-    ads_select_r99(false);
-    ads_config_defaults(&plugin.config);
-    evo_reset_score(&plugin.evo);
-    evo_reset_score(&r99_evo_rt.evo);
+    weapon_defaults(&runtime);
     r99_panel_reset(&r99_evo_rt.panels, 0);
     reset_evo_queue();
     r99_reset_evo_queue();
@@ -773,26 +766,13 @@ static void init_config(void)
         CreateDirectoryW(path, NULL);
         wcscat(path, L"\\neko");
         CreateDirectoryW(path, NULL);
-        swprintf(plugin.config_path, PLUGIN_PATH_SIZE, L"%ls\\kanouaya_flatline.ini", path);
-        swprintf(plugin.log_path, PLUGIN_PATH_SIZE, L"%ls\\kanouaya_skin.log", path);
+        swprintf(plugin_log_path(), PLUGIN_PATH_SIZE, L"%ls\\kanouaya_skin.log", path);
         wchar_t opt[2];
         verbose_log = GetEnvironmentVariableW(L"FLATLINE_DEBUG", opt, 2)==1 && opt[0]==L'1';
-        if (!ads_config_load_ini(&plugin.config, plugin.config_path)) {
-            wchar_t legacy_cfg[PLUGIN_PATH_SIZE];
-            if (swprintf(legacy_cfg, PLUGIN_PATH_SIZE, L"%ls\\flatline_evo_config.ini", path) > 0)
-                ads_config_load_ini(&plugin.config, legacy_cfg);
-        }
+        weapon_load(&runtime,path);
     }
-    if (slash && plugin.config_path[0]) {
-        swprintf(r99_path, PLUGIN_PATH_SIZE, L"%ls\\kanouaya_r99.ini", path);
-        ads_select_r99(true);
-        if (!ads_config_load_ini(&r99_config, r99_path) && GetFileAttributesW(r99_path) == INVALID_FILE_ATTRIBUTES &&
-            GetLastError() == ERROR_FILE_NOT_FOUND)
-            save_config();
-        ads_select_r99(false);
-    }
-    atomic_store_explicit(&world_skin, plugin.config.skin_variant, memory_order_relaxed);
-    ads_reset(&plugin.ads, &plugin.config);
+    atomic_store_explicit(&world_skin, runtime.weapons[WEAPON_FLATLINE].config.skin_variant, memory_order_relaxed);
+    ads_reset(&plugin.ads, &runtime.weapons[WEAPON_FLATLINE].config);
     ads_loco_reset(&loco_rt.state);
     loco_rt.has_prev_cam = false;
     loco_rt.has_prev_view_z = false;
@@ -801,64 +781,7 @@ static void init_config(void)
     r99_muzzle_pool = (R99MuzzlePool){0};
 }
 
-// All log writes occur under lock.
-static void log_line(const char *format, ...)
-{
-    if (!plugin.log_path[0])
-        return;
-    SYSTEMTIME time;
-    GetLocalTime(&time);
-    char line[2048];
-    int n = snprintf(line,sizeof(line),"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ",
-        time.wYear,time.wMonth,time.wDay,time.wHour,time.wMinute,time.wSecond,time.wMilliseconds);
-    if(n<0 || n>=(int)sizeof(line)-1) return;
-    va_list args;
-    va_start(args,format);
-    int len=vsnprintf(line+n,sizeof(line)-n,format,args);
-    va_end(args);
-    if(len<0) return;
-    n += len < (int)sizeof(line)-n ? len : (int)sizeof(line)-n-1;
-    line[n++]='\n';
-    static SRWLOCK log_lock=SRWLOCK_INIT;
-    AcquireSRWLockExclusive(&log_lock);
-    bool ok=false;
-    for(unsigned attempt=0;attempt<2;attempt++) {
-        HANDLE f=CreateFileW(plugin.log_path,FILE_APPEND_DATA|FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ|FILE_SHARE_DELETE,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
-        if(f==INVALID_HANDLE_VALUE) break;
-        LARGE_INTEGER size;
-        if(!GetFileSizeEx(f,&size)){CloseHandle(f);break;}
-        if(size.QuadPart+n<=512*1024) {
-            DWORD wrote=0;
-            ok=WriteFile(f,line,(DWORD)n,&wrote,NULL) && wrote==(DWORD)n;
-            CloseHandle(f);
-            break;
-        }
-        CloseHandle(f);
-        wchar_t old[PLUGIN_PATH_SIZE+8];
-        if(attempt || swprintf(old,PLUGIN_PATH_SIZE+8,L"%ls.1",plugin.log_path)<0 ||
-           !MoveFileExW(plugin.log_path,old,MOVEFILE_REPLACE_EXISTING)) break;
-    }
-    ReleaseSRWLockExclusive(&log_lock);
-    if(!ok) OutputDebugStringA("Flatline: log write or rotation failed\n");
-}
-
 #define TRACE_LOG(...) do { if(verbose_log) log_line(__VA_ARGS__); } while(0)
-
-static bool save_config(void)
-{
-    const wchar_t *path = ads_is_r99() ? r99_path : plugin.config_path;
-    wchar_t temporary[PLUGIN_PATH_SIZE];
-    if (!path[0] ||
-        swprintf(temporary, PLUGIN_PATH_SIZE, L"%ls.tmp", path) < 0)
-        return false;
-    if (ads_config_save_ini(slot_config(ads_is_r99()), temporary) &&
-        MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return true;
-    DeleteFileW(temporary);
-    log_line("cannot persist %ls", path);
-    return false;
-}
 
 static bool memory_access(const void *ptr, size_t size, bool write)
 {
@@ -1057,8 +980,8 @@ static bool in_game(void)
     if (!connected(plugin.engine)) {
         // After leaving a server, even a same-name BSP is a new session.
         if (!chapter_pending) {
-            plugin.evo.level_name[0] = 0;
-            r99_evo_rt.evo.level_name[0] = 0;
+            runtime.weapons[WEAPON_FLATLINE].evo.level_name[0] = 0;
+            runtime.weapons[WEAPON_R99].evo.level_name[0] = 0;
         }
         return false;
     }
@@ -1092,30 +1015,38 @@ static void lyt_reset(void)
 
 static void r99_sync_start_stage(bool animate)
 {
-    const bool prev = ads_select_r99(true);
-    r99_evo_rt.evo.start_max = ads_chapter_options()->start_max;
-    evo_sync_tier_pts(&r99_evo_rt.evo, ads_config_evo_pts_get(ADS_EVO_TIER));
-    evo_tick(&r99_evo_rt.evo, 0.f);
+    weapon_sync_stage(&runtime, WEAPON_R99);
     if (!animate)
-        r99_panel_reset(&r99_evo_rt.panels, r99_evo_rt.evo.stage);
-    else if (r99_evo_rt.evo.stage > r99_evo_rt.panels.stage)
+        r99_panel_reset(&r99_evo_rt.panels, runtime.weapons[WEAPON_R99].evo.stage);
+    else if (runtime.weapons[WEAPON_R99].evo.stage > r99_evo_rt.panels.stage)
         r99_evo_rt.fx_trigger=true;
-    ads_select_r99(prev);
 }
 
 static void sync_start_stage(void)
 {
-    const bool prev = ads_select_r99(false);
-    plugin.evo.start_max = ads_chapter_options()->start_max;
-    evo_sync_tier_pts(&plugin.evo, ads_config_evo_pts_get(ADS_EVO_TIER));
-    evo_tick(&plugin.evo, 0.f);
-    ads_select_r99(prev);
+    weapon_sync_stage(&runtime, WEAPON_FLATLINE);
+}
+
+// HUD demotions keep the visible pose, but score and FX reset immediately.
+// Map changes and normal promotions deliberately retain their own semantics.
+static void flatline_hud_stage(bool reset_score)
+{
+    EvoState *e = &runtime.weapons[WEAPON_FLATLINE].evo;
+    const unsigned old_stage = e->stage;
+    const bool moving = e->retract_left > 0.f;
+    float pose[EVO_VENT_COUNT];
+    memcpy(pose, e->vent_poses, sizeof(pose));
+    if (reset_score)
+        evo_reset_score(e);
+    sync_start_stage();
+    if (old_stage > e->stage || (reset_score && (moving || old_stage == e->stage)))
+        evo_retract_vents(e, pose);
 }
 
 static void rotate_skin(void)
 {
-    ChapterOptions *opt = ads_chapter_options();
-    const unsigned current = (unsigned)plugin.config.skin_variant;
+    ChapterOptions *opt = ads_chapter_options(WEAPON_FLATLINE);
+    const unsigned current = (unsigned)runtime.weapons[WEAPON_FLATLINE].config.skin_variant;
     const unsigned all = (1u << PBR_SKINS) - 1u;
     if (opt->skins_used == all)
         opt->skins_used = 0;
@@ -1129,21 +1060,22 @@ static void rotate_skin(void)
     QueryPerformanceCounter(&counter);
     const unsigned next = choices[(counter.LowPart ^ (unsigned)GetTickCount64()) % count];
     opt->skins_used |= 1u << next;
-    plugin.config.skin_variant = (int)next;
+    runtime.weapons[WEAPON_FLATLINE].config.skin_variant = (int)next;
     atomic_store_explicit(&world_skin, next, memory_order_relaxed);
     log_line("chapter skin=%u->%u used=%u", current, next, opt->skins_used);
 }
 
 static void reset_r99_lens_alpha(bool restore);
+static void reset_flatline_lens_alpha(bool restore);
 
 static void update_level(void)
 {
     NameMethod get_level = METHOD(NameMethod, plugin.engine, ENGINE013_GetLevelName);
     const char *name = get_level ? get_level(plugin.engine) : NULL;
-    const uint64_t score = plugin.evo.score, encore = plugin.evo.encore_count;
-    const uint64_t r99_score = r99_evo_rt.evo.score, r99_encore = r99_evo_rt.evo.encore_count;
-    if (evo_on_level_name(&plugin.evo, name)) {
-        evo_on_level_name(&r99_evo_rt.evo, name);
+    const uint64_t score = runtime.weapons[WEAPON_FLATLINE].evo.score, encore = runtime.weapons[WEAPON_FLATLINE].evo.encore_count;
+    const uint64_t r99_score = runtime.weapons[WEAPON_R99].evo.score, r99_encore = runtime.weapons[WEAPON_R99].evo.encore_count;
+    if (evo_on_level_name(&runtime.weapons[WEAPON_FLATLINE].evo, name)) {
+        evo_on_level_name(&runtime.weapons[WEAPON_R99].evo, name);
         flatline_materials_prepared = false;
         atomic_store(&world_diag,0);
         atomic_store(&rw_path,0);
@@ -1157,23 +1089,20 @@ static void update_level(void)
         const bool carry = chapter_pending;
         chapter_pending = false;
         if (carry) {
-            plugin.evo.score = score;
-            plugin.evo.encore_count = encore;
-            r99_evo_rt.evo.score = r99_score;
-            r99_evo_rt.evo.encore_count = r99_encore;
+            runtime.weapons[WEAPON_FLATLINE].evo.score = score;
+            runtime.weapons[WEAPON_FLATLINE].evo.encore_count = encore;
+            runtime.weapons[WEAPON_R99].evo.score = r99_score;
+            runtime.weapons[WEAPON_R99].evo.encore_count = r99_encore;
         }
         sync_start_stage();
         r99_sync_start_stage(false);
-        const bool previous_slot=ads_select_r99(false);
-        if (ads_chapter_options()->random_skin) {
+        if (ads_chapter_options(WEAPON_FLATLINE)->random_skin) {
             rotate_skin();
-            if (!save_config())
+            if (!weapon_save(&runtime, WEAPON_FLATLINE))
                 log_line("chapter skin history not persisted");
         }
-        ads_select_r99(true);
-        if(ads_r99_rotate_skin(&r99_config,r99_skin_count()) && !save_config())
+        if(ads_r99_rotate_skin(WEAPON_R99, &runtime.weapons[WEAPON_R99].config,r99_skin_count()) && !weapon_save(&runtime, WEAPON_R99))
             log_line("R99 chapter skin history not persisted");
-        ads_select_r99(previous_slot);
         lyt_reset();
         deactivate_audio();
         reset_evo_sound_bags();
@@ -1186,14 +1115,15 @@ static void update_level(void)
         r99_reset_evo_queue();
         plugin.shell_model = NULL;
     reset_r99_lens_alpha(false);
+    reset_flatline_lens_alpha(false);
         plugin.precached = 0;
         reset_active_ads();
         ads_loco_reset(&loco_rt.state);
         loco_rt.has_prev_cam = false;
         loco_rt.has_prev_view_z = false;
         log_line("level=%s score_reset=%d score=%" PRIu64 " stage=%u skin=%d r99_score=%" PRIu64 " r99_stage=%u",
-                 plugin.evo.level_name, !carry, plugin.evo.score, plugin.evo.stage, plugin.config.skin_variant,
-                 r99_evo_rt.evo.score, r99_evo_rt.evo.stage);
+                 runtime.weapons[WEAPON_FLATLINE].evo.level_name, !carry, runtime.weapons[WEAPON_FLATLINE].evo.score, runtime.weapons[WEAPON_FLATLINE].evo.stage, runtime.weapons[WEAPON_FLATLINE].config.skin_variant,
+                 runtime.weapons[WEAPON_R99].evo.score, runtime.weapons[WEAPON_R99].evo.stage);
         log_line("EvoDiag active local_limit=60 other_limit=20 window_ms=60000");
     }
 }
@@ -1497,6 +1427,72 @@ static void set_material_rgb(void *var, const float rgb[3])
         set_vec(var, rgb[0], rgb[1], rgb[2]);
 }
 
+static const void *fl_lens_model;
+static void *fl_lens_alpha_vars[2];
+static void *fl_lens_color_vars[2];
+static int fl_lens_alpha_state = -1;
+
+static void reset_flatline_lens_alpha(bool restore)
+{
+    if (restore && fl_lens_alpha_state == 1) {
+        static const float one[3] = {1.0f, 1.0f, 1.0f};
+        for (unsigned i = 0; i < 2; ++i) {
+            if (fl_lens_alpha_vars[i]) {
+                SetMaterialFloatFn set_float = METHOD(SetMaterialFloatFn, fl_lens_alpha_vars[i], MATVAR_SetFloatValue);
+                if (set_float) set_float(fl_lens_alpha_vars[i], 1.0f);
+            }
+            if (fl_lens_color_vars[i])
+                set_material_rgb(fl_lens_color_vars[i], one);
+        }
+    }
+    fl_lens_model = NULL;
+    fl_lens_alpha_vars[0] = fl_lens_alpha_vars[1] = NULL;
+    fl_lens_color_vars[0] = fl_lens_color_vars[1] = NULL;
+    fl_lens_alpha_state = -1;
+}
+
+static void sync_flatline_lens_alpha(const void *model, bool hide)
+{
+    if (!plugin.materials)
+        return;
+    const int want = hide ? 1 : 0;
+    if (hide && model && model != fl_lens_model) {
+        static const char *const paths[2] = {
+            FLATLINE_MATERIAL_DIR "flatline_reticle_1x",
+            FLATLINE_MATERIAL_DIR "flatline_reticle_2x"
+        };
+        FindMaterialFn find_material = METHOD(FindMaterialFn, plugin.materials, MATSYS080_FindMaterial);
+        for (unsigned i = 0; i < 2; ++i) {
+            void *mat = find_material ? find_material(plugin.materials, paths[i], "Model textures", false, NULL) : NULL;
+            fl_lens_alpha_vars[i] = mat ? bind_material_var(mat, paths[i], "$alpha",
+                                                            MATVAR_SetFloatValue, fl_lens_alpha_vars[i]) : NULL;
+            fl_lens_color_vars[i] = mat ? bind_material_var(mat, paths[i], "$color",
+                                                            MATVAR_SetVecValue_3, fl_lens_color_vars[i]) : NULL;
+        }
+        fl_lens_model = model;
+        fl_lens_alpha_state = -1;
+    }
+    if (fl_lens_alpha_state == want)
+        return;
+    bool applied = false;
+    const float rgb[3] = {hide ? 0.0f : 1.0f, hide ? 0.0f : 1.0f, hide ? 0.0f : 1.0f};
+    for (unsigned i = 0; i < 2; ++i) {
+        if (fl_lens_alpha_vars[i]) {
+            SetMaterialFloatFn set_float = METHOD(SetMaterialFloatFn, fl_lens_alpha_vars[i], MATVAR_SetFloatValue);
+            if (set_float) {
+                set_float(fl_lens_alpha_vars[i], hide ? 0.0f : 1.0f);
+                applied = true;
+            }
+        }
+        if (fl_lens_color_vars[i]) {
+            set_material_rgb(fl_lens_color_vars[i], rgb);
+            applied = true;
+        }
+    }
+    if (applied)
+        fl_lens_alpha_state = want;
+}
+
 static void update_shell_emission(const void *model, const float rgb[3])
 {
     const bool first = model != plugin.shell_model;
@@ -1578,14 +1574,16 @@ static bool vm_overlay_has_active_seq(const void *vm, int seq_a, int seq_b)
 
 // Recheck the network class at sound dispatch: Uzi shares the reload samples
 // and can become active between OverrideView and EmitSound.
-static bool weapon_slot(int index, bool r99)
+static bool weapon_slot(int index, WeaponId id)
 {
     PtrOfInt get = METHOD(PtrOfInt, plugin.entities, ENTS_GetClientNetworkable);
     void *net = index > 0 && get ? get(plugin.entities, index) : NULL;
     typedef const ClientClass *(SDK_THISCALL *GetClass)(void *);
     GetClass fn = METHOD(GetClass, net, NETWORKABLE_GetClientClass);
     const ClientClass *cls = fn ? fn(net) : NULL;
-    const char *expected = r99 ? "CSMG_Silenced" : "CRifle_AK47";
+    const WeaponProfile *profile = weapon_profile(id);
+    if (!profile) return false;
+    const char *expected = profile->network_class;
     return memory_access(cls,sizeof(*cls),false) &&
         memory_access(cls->m_pNetworkName,strlen(expected)+1,false) &&
         !strcmp(cls->m_pNetworkName,expected);
@@ -1595,39 +1593,32 @@ static bool weapon_slot(int index, bool r99)
 // from the slot, a loose pack, or a VPK filename. Read only fixed header fields.
 static bool flatline_model_match(const void *header, bool world)
 {
-    if (!memory_access(header, 240, false)) return false;
-    const unsigned char *h = header;
-    const char *name = world ? "w_models/weapons/w_rifle_ak47.mdl" : "v_models/v_rifle_ak47.mdl";
-    static const uint32_t fields[][3] = {
-        {0,0x54534449,0x54534449}, {4,49,49}, {8,2878524923u,4182231042u},
-        {76,345972,3452}, {156,86,1}, {160,664,664}, {188,47,1},
-        {204,14,8}, {224,4,4}, {232,5,3}, {236,325784,1588}
-    };
-    for (unsigned i=0; i<sizeof(fields)/sizeof(fields[0]); ++i)
-        if (memcmp(h+fields[i][0], &fields[i][1+world], 4)) return false;
-    return !memcmp(h+12,name,strlen(name)+1);
+    return memory_access(header, 240, false) && flatline_header_match(header,world);
 }
 
-static bool owned_view(const void *model, bool r99)
+static bool owned_view(const void *model, WeaponId id)
 {
     typedef const void *(SDK_THISCALL *Studio)(void *, const void *);
     Studio studio = METHOD(Studio,plugin.models,MODEL_GetStudiomodel);
     const void *hdr = studio && model ? studio(plugin.models,model) : NULL;
-    if (!r99) return flatline_model_match(hdr,false);
+    if (id == WEAPON_FLATLINE) return flatline_model_match(hdr,false);
+    if (id != WEAPON_R99) return false;
     return memory_access(hdr,R99_VM_HEADER_BYTES,false) && r99_model_match(hdr,false);
 }
 
 // Menus and late kill reports can arrive while a different slot is equipped.
 // Query the engine's winning precached model, not the files on disk.
-static bool mounted_view(bool r99)
+static bool mounted_view(WeaponId weapon)
 {
     typedef int (SDK_THISCALL *Index)(void *, const char *);
     typedef const void *(SDK_THISCALL *Model)(void *, int);
     Index index = METHOD(Index,plugin.models,MODEL_GetModelIndex);
     Model model = METHOD(Model,plugin.models,MODEL_GetModel);
-    const char *path = r99 ? "models/v_models/v_silenced_smg.mdl" : "models/v_models/v_rifle_ak47.mdl";
+    const WeaponProfile *profile = weapon_profile(weapon);
+    if (!profile) return false;
+    const char *path = profile->view_path;
     const int id = index && model ? index(plugin.models,path) : -1;
-    return id > 0 && owned_view(model(plugin.models,id),r99);
+    return id > 0 && owned_view(model(plugin.models,id),weapon);
 }
 
 static GameContext game_context(void)
@@ -1703,11 +1694,10 @@ static GameContext game_context(void)
     game.model_index = index;
     game.model = get_model(plugin.models, index);
     const char *name = game.model ? get_name(plugin.models, game.model) : NULL;
-    game.holding_ak47 = game.active_weapon && name && !_stricmp(basename_of(name), "v_rifle_ak47.mdl") &&
-        weapon_slot(game.weapon_index,false) && owned_view(game.model,false);
-    game.holding_r99 = game.active_weapon && name && !_stricmp(basename_of(name), "v_silenced_smg.mdl") &&
-        weapon_slot(game.weapon_index,true) && owned_view(game.model,true);
-    if (game.holding_r99) {
+    const WeaponId candidate = game.active_weapon && name ? weapon_from_view(basename_of(name)) : WEAPON_NONE;
+    if (candidate != WEAPON_NONE && weapon_slot(game.weapon_index,candidate) && owned_view(game.model,candidate))
+        game.weapon_id = candidate;
+    if (game.weapon_id == WEAPON_R99) {
         InspectTrack dep_track = {0};
         game.vm_overlay_reload = vm_overlay_has_active_seq(game.viewmodel,R99_SEQ_RELOAD,R99_SEQ_RELOAD_LAYER) ||
             vm_overlay_has_active_seq(game.viewmodel,R99_SEQ_RELOAD_TAC,R99_SEQ_RELOAD_TAC_LAYER);
@@ -1844,7 +1834,7 @@ static bool fx_dirty;
 static bool route_fx(unsigned id,float gain)
 {
     FxRoutes *r=&routes[id==FL_DEPLOY ? 0 : id<FL_OPTIC1 ? 1 : 2];
-    bool accepted=ads_config_indep_gunfire_get() && flatline_audio_fx(id,gain);
+    bool accepted=ads_config_indep_gunfire_get(WEAPON_FLATLINE) && flatline_audio_fx(id,gain);
     if(accepted) ++r->queued;
     else if(id<FL_OPTIC1) ++r->native;
     fx_dirty=true;
@@ -1862,10 +1852,8 @@ static bool play_sound_at(SoundCue cue, float gain)
 
 static void play_evo_sound_at(SoundCue cue, float gain)
 {
-    const bool prev = ads_select_r99(false);
-    const int evo_pct = ads_config_evo_vol_pct_get();
-    const bool indep = ads_config_indep_gunfire_get();
-    ads_select_r99(prev);
+    const int evo_pct = ads_config_evo_vol_pct_get(WEAPON_FLATLINE);
+    const bool indep = ads_config_indep_gunfire_get(WEAPON_FLATLINE);
     if (evo_pct <= 0) return;
     if (cue >= SOUND_EVO_LVL1_01 && cue <= SOUND_EVO_LVL3_03 &&
         indep && flatline_audio_is_ready() &&
@@ -1877,22 +1865,20 @@ static void play_evo_sound_at(SoundCue cue, float gain)
 
 static void r99_play_evo_layers_at(unsigned atk_idx, unsigned tail_idx, float gain)
 {
-    const bool prev = ads_select_r99(true);
-    const int evo_pct = ads_config_evo_vol_pct_get();
-    ads_select_r99(prev);
+    const int evo_pct = ads_config_evo_vol_pct_get(WEAPON_R99);
     if (evo_pct <= 0) return;
     r99_audio_trigger_evo_layers(atk_idx, tail_idx, gain);
 }
 
 static void play_low_ammo_for_clip(int remaining_clip)
 {
-    if (active_r99) return;
+    if (runtime.active == WEAPON_R99) return;
     const ULONGLONG now=GetTickCount64();
     const bool rejected=audio_rt.low_until && now<=audio_rt.low_until && remaining_clip==audio_rt.pending_low_clip;
     audio_rt.low_until=0;
-    if (!rejected && ((ads_config_indep_gunfire_get() && flatline_audio_is_ready() && audio_rt.local_active_ak47) ||
+    if (!rejected && ((ads_config_indep_gunfire_get(WEAPON_FLATLINE) && flatline_audio_is_ready() && audio_rt.local_active_ak47) ||
         (audio_rt.last_indep_ms && now - audio_rt.last_indep_ms < 250))) return;
-    if (!ads_config_low_ammo_cue_get() || remaining_clip < 0 || remaining_clip >= 6)
+    if (!ads_config_low_ammo_cue_get(WEAPON_FLATLINE) || remaining_clip < 0 || remaining_clip >= 6)
         return;
     if (remaining_clip == 0) {
         play_sound_at(SOUND_LOW_AMMO_LAST, 1.00f);
@@ -1909,7 +1895,7 @@ static void play_optic_sound(int optic)
     static const SoundCue cues[ADS_OPTIC_COUNT] = {SOUND_OPTIC_DROP, SOUND_OPTIC_1X, SOUND_OPTIC_2X};
     static const unsigned ids[ADS_OPTIC_COUNT] = {FL_DROP, FL_OPTIC1, FL_OPTIC2};
     if ((unsigned)optic >= ADS_OPTIC_COUNT) return;
-    if (active_r99) {
+    if (runtime.active == WEAPON_R99) {
         fx_dirty = true;
         const unsigned r99_id = optic ? FL_OPTIC1 : FL_DROP;
         if (r99_audio_fx(r99_id, 1.f)) { ++routes[2].queued; return; }
@@ -1964,28 +1950,28 @@ static void r99_queue_stage_fx(GameContext game, EvoTrigger trigger)
 {
     if (trigger == EVO_TRIGGER_NONE)
         return;
-    if (!game.holding_r99 || game.dead || game.incap || plugin.map_transitioning ||
+    if ((game.weapon_id != WEAPON_R99) || game.dead || game.incap || plugin.map_transitioning ||
         r99_evo_rt.pending_count == MAX_PENDING_FX) {
         r99_defer_trigger(trigger);
         return;
     }
-    evo_trigger_stage_fx(&r99_evo_rt.evo, trigger);
+    evo_trigger_stage_fx(&runtime.weapons[WEAPON_R99].evo, trigger);
     R99PendingFx *fx = &r99_evo_rt.pending[r99_evo_rt.pending_count++];
     fx->trigger = trigger;
-    r99_pick_evo_layers(r99_evo_rt.evo.stage, &fx->atk_idx, &fx->tail_idx);
+    r99_pick_evo_layers(runtime.weapons[WEAPON_R99].evo.stage, &fx->atk_idx, &fx->tail_idx);
 }
 
 static void queue_stage_fx(GameContext game, EvoTrigger trigger)
 {
     if (trigger == EVO_TRIGGER_NONE)
         return;
-    if (!game.holding_ak47 || game.dead || game.incap || plugin.map_transitioning ||
+    if ((game.weapon_id != WEAPON_FLATLINE) || game.dead || game.incap || plugin.map_transitioning ||
         plugin.pending_count == MAX_PENDING_FX) {
         defer_trigger(trigger);
         return;
     }
-    evo_trigger_stage_fx(&plugin.evo, trigger);
-    const SoundCue cue = pick_evo_sound(plugin.evo.stage);
+    evo_trigger_stage_fx(&runtime.weapons[WEAPON_FLATLINE].evo, trigger);
+    const SoundCue cue = pick_evo_sound(runtime.weapons[WEAPON_FLATLINE].evo.stage);
     plugin.pending[plugin.pending_count++] = (PendingFx){game.viewmodel_handle, cue, trigger};
 }
 
@@ -2002,26 +1988,6 @@ static int index_of_user(int user_id)
 {
     IntOfInt get_index = METHOD(IntOfInt, plugin.engine, ENGINE_GetPlayerForUserID);
     return user_id > 0 && get_index ? get_index(plugin.engine, user_id) : 0;
-}
-
-static bool weapon_contains_ak47(const char *weapon)
-{
-    if (!weapon)
-        return false;
-    for (; *weapon; ++weapon)
-        if (!_strnicmp(weapon, "ak47", sizeof("ak47") - 1))
-            return true;
-    return false;
-}
-
-static bool weapon_contains_smg_silenced(const char *weapon)
-{
-    if (!weapon)
-        return false;
-    for (; *weapon; ++weapon)
-        if (!_strnicmp(weapon, "smg_silenced", sizeof("smg_silenced") - 1))
-            return true;
-    return false;
 }
 
 static EvoKill named_infected(const char *name, unsigned *si_type)
@@ -2105,20 +2071,10 @@ static const char *trigger_name(EvoTrigger trigger)
 
 static void log_score(const char *source, uint64_t before, EvoTrigger trigger)
 {
-    const EvoState *s = &plugin.evo;
+    const EvoState *s = &runtime.weapons[WEAPON_FLATLINE].evo;
     TRACE_LOG("%s delta=%" PRIu64 " score=%" PRIu64 " tier=%" PRIu64 " stage=%u encore=%" PRIu64 " action=%s",
              source, s->score - before, s->score, s->last_tier, s->stage, s->encore_count,
              trigger_name(trigger));
-}
-
-static EvoRules current_evo_rules_for(bool r99)
-{
-    const bool prev = ads_select_r99(r99);
-    const EvoRules rules = {ads_config_evo_pts_get(ADS_EVO_TIER), ads_config_evo_pts_get(ADS_EVO_COMMON),
-                            ads_config_evo_pts_get(ADS_EVO_SPECIAL), ads_config_evo_pts_get(ADS_EVO_BOSS),
-                            ads_config_evo_max_stage_fx_get()};
-    ads_select_r99(prev);
-    return rules;
 }
 
 static void bind_client_mode(void);
@@ -2173,27 +2129,26 @@ static void diag_text(char out[65], const char *src)
     out[n] = 0;
 }
 
-static bool play_kill_feedback_for(GameContext game, bool r99)
+static bool play_kill_feedback_for(GameContext game, WeaponId weapon)
 {
-    const bool prev = ads_select_r99(r99);
-    const bool enabled = ads_config_kill_feedback_get();
-    ads_select_r99(prev);
+    const bool enabled = ads_config_kill_feedback_get(weapon);
     return enabled && !game.dead && !game.incap && !plugin.map_transitioning &&
            flatline_audio_is_ready() && flatline_audio_trigger_knockdown(1.25f);
 }
 
-static EvoTrigger credit_evo_for(bool r99, GameContext game, EvoKill kind, EvoVictim victim,
+static EvoTrigger credit_evo_for(WeaponId weapon, GameContext game, EvoKill kind, EvoVictim victim,
                                  EvoKillSource source, EvoDecision *decision, bool trace, bool feedback_sent)
 {
-    EvoState *evo = r99 ? &r99_evo_rt.evo : &plugin.evo;
-    const EvoRules rules = current_evo_rules_for(r99);
-    const bool one_kill = slot_config(r99)->one_kill_evo;
+    const bool r99 = weapon == WEAPON_R99;
+    EvoState *evo = &runtime.weapons[weapon].evo;
+    const EvoRules rules = weapon_rules(weapon);
+    const bool one_kill = runtime.weapons[weapon].config.one_kill_evo;
     bool is_new_kill = false;
     EvoTrigger trigger = evo_record_kill_observed(evo, kind, victim, source, GetTickCount64(),
                                                  &rules, one_kill, &is_new_kill, decision);
     if (trace) log_line("EvoPath r99=%d step=scored fresh=%d score=%" PRIu64, r99, is_new_kill, evo->score);
     if (!feedback_sent && is_new_kill && (kind == EVO_KILL_SPECIAL || kind == EVO_KILL_BOSS))
-        play_kill_feedback_for(game, r99);
+        play_kill_feedback_for(game, weapon);
     if (trace) log_line("EvoPath r99=%d step=feedback_done", r99);
     if (r99) r99_queue_stage_fx(game, trigger);
     else queue_stage_fx(game, trigger);
@@ -2249,11 +2204,11 @@ static void lyt_tick(GameContext game, bool active, bool clip_shot)
         log_line("LYT HUD matched local_special=%d", total);
     }
     const int old = lyt.track.total;
-    unsigned added = lyt_sample_for(&lyt.track, &hud, info.sdk.name, total, now, active_r99);
+    unsigned added = lyt_sample_for(&lyt.track, &hud, info.sdk.name, total, now, (runtime.active == WEAPON_R99));
     unsigned sent = 0;
     for (unsigned i = 0; i < lyt.track.fresh_count; ++i) {
         lyt.settled_feed[lyt.track.fresh[i]]=0;
-        if (!play_kill_feedback_for(game, active_r99)) continue;
+        if (!play_kill_feedback_for(game, game.weapon_id)) continue;
         sent |= 1u << i;
         lyt_remember_sound(&lyt.sounds, lyt.track.fresh[i], now);
     }
@@ -2267,20 +2222,20 @@ static void lyt_tick(GameContext game, bool active, bool clip_shot)
     if (!added && old != total && total >= 0 && diag_allow(true))
         log_line("LYT local_special=%d pending=%u", total, lyt.track.pending);
     for (unsigned i = 0; i < added; ++i) {
-        EvoState *target_evo = active_r99 ? &r99_evo_rt.evo : &plugin.evo;
+        EvoState *target_evo = &runtime.weapons[game.weapon_id].evo;
         uint64_t before = target_evo->score;
         EvoDecision decision;
-        EvoTrigger trigger = credit_evo_for(active_r99, game, EVO_KILL_SPECIAL, (EvoVictim){0}, EVO_SOURCE_LYT_HUD, &decision, false,
+        EvoTrigger trigger = credit_evo_for(game.weapon_id, game, EVO_KILL_SPECIAL, (EvoVictim){0}, EVO_SOURCE_LYT_HUD, &decision, false,
                                             (played & (1u << i)) != 0);
         const LytTiming row=lyt.track.settled[i];
         lyt.settled_feed[row.type]=row.feed;
         const uint64_t credit=GetTickCount64();
         log_line("LYT timing type=%u r99=%d feed_ms=%" PRIu64 " rank_ms=%" PRIu64 " credit_ms=%" PRIu64
-                 " elapsed_ms=%" PRIu64,row.type,active_r99,row.feed,row.rank,credit,credit-row.feed);
+                 " elapsed_ms=%" PRIu64,row.type,(runtime.active == WEAPON_R99),row.feed,row.rank,credit,credit-row.feed);
         if (diag_allow(true))
             log_line("EvoDiag event=lyt_hud local=1 result=credited kind=special before=%" PRIu64
                      " after=%" PRIu64 " stage=%u action=%s r99=%d", before, target_evo->score,
-                     target_evo->stage, trigger_name(trigger), active_r99);
+                     target_evo->stage, trigger_name(trigger), (runtime.active == WEAPON_R99));
     }
 }
 
@@ -2298,8 +2253,8 @@ static void SDK_THISCALL fire_event(void *self, void *event)
     if (!strcmp(name, "round_start") || !strcmp(name, "map_transition") || !strcmp(name, "game_newmap")) {
         lyt_reset();
         if (!strcmp(name, "round_start")) {
-            waiting_si.count = 0;
-            r99_evo_rt.waiting_si.count = 0;
+            runtime.weapons[WEAPON_FLATLINE].waiting.count = 0;
+            runtime.weapons[WEAPON_R99].waiting.count = 0;
             plugin.map_transitioning = false;
         } else {
             discard_vfx(true);
@@ -2318,14 +2273,14 @@ static void SDK_THISCALL fire_event(void *self, void *event)
         }
         const bool transition = !strcmp(name, "map_transition");
         if (transition)
-            chapter_pending = plugin.evo.level_name[0] != 0;
+            chapter_pending = runtime.weapons[WEAPON_FLATLINE].evo.level_name[0] != 0;
         if (in_game())
             update_level();
         if (transition) {
             plugin.map_transitioning = true;
             clear_world();
         }
-        log_line("event %s level=%s", name, plugin.evo.level_name);
+        log_line("event %s level=%s", name, runtime.weapons[WEAPON_FLATLINE].evo.level_name);
         goto done;
     }
 
@@ -2366,7 +2321,7 @@ static void SDK_THISCALL fire_event(void *self, void *event)
     if (!strcmp(name, "weapon_fire")) {
         // Last round and auto-reload may arrive in the same frame. Count it
         // for pre-reload clip reconstruction only; leave Fire to the engine.
-        if (game.holding_r99 && get_int(event,"userid",0)==local_user) {
+        if ((game.weapon_id == WEAPON_R99) && get_int(event,"userid",0)==local_user) {
             GetString get_string = METHOD(GetString,event,EVENT_GetString);
             const char *w = get_string ? get_string(event,"weapon","") : "";
             if (w && (!*w || !_stricmp(w,"smg_silenced") || !_stricmp(w,"weapon_smg_silenced"))) {
@@ -2379,11 +2334,11 @@ static void SDK_THISCALL fire_event(void *self, void *event)
                 }
             }
         }
-        if (get_int(event, "userid", 0) == local_user && game.holding_ak47 &&
+        if (get_int(event, "userid", 0) == local_user && (game.weapon_id == WEAPON_FLATLINE) &&
             !game.dead && !game.incap && !plugin.map_transitioning) {
             GetString get_string = METHOD(GetString, event, EVENT_GetString);
             const char *weapon = get_string ? get_string(event, "weapon", "") : "";
-            if (weapon && (weapon_contains_ak47(weapon) || !weapon[0])) {
+            if (weapon && (weapon_event_matches(WEAPON_FLATLINE, weapon) || !weapon[0])) {
                 if (lyt.track.name[0] && *weapon) lyt.track.shot = GetTickCount64();
                 if (plugin.shots_since_tick < 16)
                     ++plugin.shots_since_tick;
@@ -2412,8 +2367,8 @@ static void SDK_THISCALL fire_event(void *self, void *event)
     EvoVictim victim = {0};
     EvoKill kind = 0;
     const char *result = "unknown", *match = "-";
-    bool kill_for_r99 = false;
-    uint64_t before = plugin.evo.score;
+    WeaponId credit_id = WEAPON_NONE;
+    uint64_t before = runtime.weapons[WEAPON_FLATLINE].evo.score;
     EvoTrigger trigger = EVO_TRIGGER_NONE;
     bool aborted = false, melee_only = false;
     unsigned si_type = 0;
@@ -2447,13 +2402,13 @@ static void SDK_THISCALL fire_event(void *self, void *event)
         diagnostic_weapon_id = weapon;
         const bool minigun = get_bool && get_bool(event, "minigun", false);
         const bool blast = get_bool && get_bool(event, "blast", false);
-        const bool is_ak47 = weapon == 26;
-        const bool is_r99 = weapon == 7;
-        const bool eligible = get_bool && (is_ak47 || is_r99) && !minigun && !blast;
-        kill_for_r99 = is_r99;
+        credit_id = weapon_event_number(weapon);
+        const bool is_ak47 = credit_id == WEAPON_FLATLINE;
+        const bool is_r99 = credit_id == WEAPON_R99;
+        const bool eligible = get_bool && credit_id != WEAPON_NONE && !minigun && !blast;
         TRACE_LOG("infected_death attacker=%d infected_id=%d weapon_id=%d id_is_ak47=%d id_is_r99=%d "
                  "holding_ak47=%d holding_r99=%d minigun=%d blast=%d%s",
-                 attacker, victim.entity_id, weapon, is_ak47, is_r99, game.holding_ak47, game.holding_r99,
+                 attacker, victim.entity_id, weapon, is_ak47, is_r99, (game.weapon_id == WEAPON_FLATLINE), (game.weapon_id == WEAPON_R99),
                  minigun, blast, eligible ? "" : " skipped_other");
         if (!eligible)
             goto done;
@@ -2473,15 +2428,13 @@ static void SDK_THISCALL fire_event(void *self, void *event)
         const EvoKill named = named_infected(victim_name, &si_type);
         if (diagnostic || verbose_log) diag_text(victim_text, victim_name);
         const char *weapon = get_string ? get_string(event, "weapon", "") : "";
-        const bool is_ak47 = weapon_contains_ak47(weapon);
-        const bool is_r99 = weapon_contains_smg_silenced(weapon);
-        const bool eligible = is_ak47 || is_r99;
-        kill_for_r99 = is_r99;
+        credit_id = weapon_death_event(weapon);
+        const bool eligible = credit_id != WEAPON_NONE;
         const bool missing_weapon = !weapon || !*weapon;
         if (diagnostic || verbose_log) diag_text(weapon_text, weapon);
         if (diagnostic) diagnostic_weapon_id = get_int(event, "weapon_id", -1);
         if (trace) log_line("EvoPath event=%s step=fields userid=%d entity=%d named=%d r99=%d",
-                            name, victim.user_id, victim.entity_id, named, kill_for_r99);
+                            name, victim.user_id, victim.entity_id, named, (credit_id == WEAPON_R99));
         kind = 0;
         if (eligible && !aborted) {
             EvoKill entity = 0;
@@ -2502,7 +2455,7 @@ static void SDK_THISCALL fire_event(void *self, void *event)
         TRACE_LOG("player_death attacker=%d victim_userid=%d entity_id=%d victimname=%s "
                  "weapon=%s holding_ak47=%d holding_r99=%d kill_kind=%d%s",
                  attacker, victim.user_id, victim.entity_id, victim_text,
-                 weapon_text, game.holding_ak47, game.holding_r99, kind, eligible ? "" : " skipped_other");
+                 weapon_text, (game.weapon_id == WEAPON_FLATLINE), (game.weapon_id == WEAPON_R99), kind, eligible ? "" : " skipped_other");
         if (!kind) {
             result = aborted ? "aborted" : missing_weapon ? "missing_weapon" :
                      !eligible ? "wrong_weapon" : "unclassified";
@@ -2523,24 +2476,17 @@ static void SDK_THISCALL fire_event(void *self, void *event)
         GetString get_string = METHOD(GetString, event, EVENT_GetString);
         const char *weapon = get_string ? get_string(event, "weapon", "") : "";
         if (diagnostic) diag_text(weapon_text, weapon);
-        const bool has_weapon = weapon && *weapon;
-        const bool ak_weapon = has_weapon && weapon_contains_ak47(weapon);
-        const bool r99_weapon = has_weapon && weapon_contains_smg_silenced(weapon);
         const int weapon_id = get_int(event, "weapon_id", -1);
         diagnostic_weapon_id = weapon_id;
         if (trace) log_line("EvoPath event=%s step=fields entity=%d", name, victim.entity_id);
         // Retail boss-only events omit the killing weapon. Preserve the Stage 0
         // held-weapon fallback when weapon-bearing metadata is unavailable.
-        const bool prior_ak = evo_take_candidate(&waiting_si, victim, GetTickCount64(), &feedback_sent);
-        const bool prior_r99 = evo_take_candidate(&r99_evo_rt.waiting_si, victim, GetTickCount64(), &feedback_sent);
-        const bool from_ak47 = has_weapon ? ak_weapon :
-                               weapon_id >= 0 ? weapon_id == 26 : (prior_ak || game.holding_ak47);
-        const bool from_r99 = has_weapon ? r99_weapon :
-                              weapon_id >= 0 ? weapon_id == 7 : (prior_r99 || game.holding_r99);
-        kill_for_r99 = !from_ak47 && from_r99;
-        const bool eligible = get_bool && (from_ak47 || from_r99) && !melee_only;
+        const bool prior_ak = evo_take_candidate(&runtime.weapons[WEAPON_FLATLINE].waiting, victim, GetTickCount64(), &feedback_sent);
+        const bool prior_r99 = evo_take_candidate(&runtime.weapons[WEAPON_R99].waiting, victim, GetTickCount64(), &feedback_sent);
+        credit_id = weapon_boss_event(weapon,weapon_id,game.weapon_id,prior_ak,prior_r99);
+        const bool eligible = get_bool && credit_id != WEAPON_NONE && !melee_only;
         TRACE_LOG("%s attacker=%d victim_userid=%d entity_id=%d holding_ak47=%d holding_r99=%d melee_only=%d%s",
-                 name, attacker, victim.user_id, victim.entity_id, game.holding_ak47, game.holding_r99, melee_only,
+                 name, attacker, victim.user_id, victim.entity_id, (game.weapon_id == WEAPON_FLATLINE), (game.weapon_id == WEAPON_R99), melee_only,
                  eligible ? "" : " skipped_other");
         match = "boss_event";
         if (!eligible) {
@@ -2552,13 +2498,13 @@ static void SDK_THISCALL fire_event(void *self, void *event)
     }
 
     // Validate before consuming feedback, queuing provisional points or crediting kills.
-    if (!(kill_for_r99 ? game.holding_r99 : game.holding_ak47) &&
-        (weapon_slot(game.weapon_index,kill_for_r99) || !mounted_view(kill_for_r99))) {
+    if (game.weapon_id != credit_id &&
+        (weapon_slot(game.weapon_index,credit_id) || !mounted_view(credit_id))) {
         result = "unowned_model";
         goto report;
     }
-    EvoState *target_evo = kill_for_r99 ? &r99_evo_rt.evo : &plugin.evo;
-    EvoWaiting *target_wait = kill_for_r99 ? &r99_evo_rt.waiting_si : &waiting_si;
+    EvoState *target_evo = &runtime.weapons[credit_id].evo;
+    EvoWaiting *target_wait = &runtime.weapons[credit_id].waiting;
     before = target_evo->score;
 
     EvoDecision decision;
@@ -2585,7 +2531,7 @@ static void SDK_THISCALL fire_event(void *self, void *event)
         if (lyt.announced) {
             const bool accepted=evo_wait_special(target_wait, target_evo, victim, GetTickCount64(), feedback_sent);
             if (accepted && !feedback_sent)
-                target_wait->entries[target_wait->count-1].feedback_sent=play_kill_feedback_for(game, kill_for_r99);
+                target_wait->entries[target_wait->count-1].feedback_sent=play_kill_feedback_for(game, credit_id);
             result = accepted ? "pending_identity" : "not_queued";
             goto report;
         }
@@ -2596,25 +2542,25 @@ static void SDK_THISCALL fire_event(void *self, void *event)
         lyt.native = true;
         memset(&lyt.track, 0, sizeof(lyt.track));
     }
-    if (trace) log_line("EvoPath event=%s r99=%d step=before_score kind=%d", name, kill_for_r99, kind);
-    trigger = credit_evo_for(kill_for_r99, game, kind, victim, source, &decision, trace, feedback_sent);
+    if (trace) log_line("EvoPath event=%s r99=%d step=before_score kind=%d", name, (credit_id == WEAPON_R99), kind);
+    trigger = credit_evo_for(credit_id, game, kind, victim, source, &decision, trace, feedback_sent);
     result = decision == EVO_NEW ? "credited" : decision == EVO_UPGRADE ? "upgrade" : "duplicate";
-    if (!kill_for_r99) log_score(name, before, trigger);
+    if (credit_id == WEAPON_FLATLINE) log_score(name, before, trigger);
     else TRACE_LOG("R99 %s delta=%" PRIu64 " score=%" PRIu64 " tier=%" PRIu64 " stage=%u encore=%" PRIu64 " action=%s",
                    name, target_evo->score - before, target_evo->score, target_evo->last_tier,
                    target_evo->stage, target_evo->encore_count, trigger_name(trigger));
 report:
     if (diagnostic || (!observe && (kind == EVO_KILL_SPECIAL || kind == EVO_KILL_BOSS) && diag_allow(true))) {
-        const EvoState *rep_evo = kill_for_r99 ? &r99_evo_rt.evo : &plugin.evo;
+        const EvoState *rep_evo = (credit_id == WEAPON_R99) ? &runtime.weapons[WEAPON_R99].evo : &runtime.weapons[WEAPON_FLATLINE].evo;
         log_line("EvoDiag event=%s local=%d result=%s victim=\"%s\" weapon=\"%s\" weapon_id=%d "
                  "held=%d abort=%d melee=%d entity=%d class=%s team=%d zombie=%d via=%s kind=%s "
                  "before=%" PRIu64 " after=%" PRIu64 " stage=%u action=%s%s",
                  name, local, result, victim_text, weapon_text, diagnostic_weapon_id,
-                 kill_for_r99 ? game.holding_r99 : game.holding_ak47, aborted, melee_only, victim.entity_id,
+                 (credit_id == WEAPON_R99) ? (game.weapon_id == WEAPON_R99) : (game.weapon_id == WEAPON_FLATLINE), aborted, melee_only, victim.entity_id,
                  info.network, info.team, info.zombie, match,
                  kind == EVO_KILL_SPECIAL ? "special" : kind == EVO_KILL_BOSS ? "boss" :
                  kind == EVO_KILL_COMMON ? "common" : "-", before, rep_evo->score, rep_evo->stage,
-                 trigger_name(trigger), kill_for_r99 ? " r99=1" : "");
+                 trigger_name(trigger), (credit_id == WEAPON_R99) ? " r99=1" : "");
     }
 done:
     unlock_plugin();
@@ -2764,7 +2710,7 @@ static void enforce_ads_sequence(void *vm)
 {
     if (plugin.map_transitioning)
         return;
-    const bool tactical = plugin.reload_active && plugin.reload_is_tactical && slot_config(active_r99)->tactical_reload;
+    const bool tactical = plugin.reload_active && plugin.reload_is_tactical && runtime.weapons[frame_settings()].config.tactical_reload;
     const bool to_ads = plugin.ads.aiming || plugin.ads.eased > 0.35f;
     if (!tactical) {
         if (plugin.reload_active || (!to_ads && plugin.ads.eased > 0.0001f))
@@ -2790,7 +2736,7 @@ static void enforce_ads_sequence(void *vm)
         if (owner && owner != vm)
             continue;
         memcpy(&seq, layer + ANIM_LAYER_SEQUENCE_OFFSET, sizeof(seq));
-        const int sequence = active_r99 ? r99_overlay_sequence(seq,tactical,to_ads) : tactical ? (seq == VM_SEQ_RELOAD ? VM_SEQ_RELOAD_TAC :
+        const int sequence = (runtime.active == WEAPON_R99) ? r99_overlay_sequence(seq,tactical,to_ads) : tactical ? (seq == VM_SEQ_RELOAD ? VM_SEQ_RELOAD_TAC :
                                         seq == VM_SEQ_RELOAD_LAYER ? VM_SEQ_RELOAD_TAC_LAYER : seq) :
                                         ads_fire_sequence(seq, to_ads);
         if (sequence != seq) {
@@ -2806,10 +2752,10 @@ static void enforce_ads_sequence(void *vm)
 
 static void write_evo_model(void *vm)
 {
-    write_netvar(vm, plugin.net.pose, plugin.evo.vent_poses, sizeof(plugin.evo.vent_poses));
+    write_netvar(vm, plugin.net.pose, runtime.weapons[WEAPON_FLATLINE].evo.vent_poses, sizeof(runtime.weapons[WEAPON_FLATLINE].evo.vent_poses));
     // Never feed a cosmetic optic back into the predicted viewmodel in D3D mode.
     if (use_d3d9_vfx() && plugin.d3d9_was_active) return;
-    const int body = plugin.config.optic + 3 * (int)plugin.evo.shell_variant;
+    const int body = runtime.weapons[WEAPON_FLATLINE].config.optic + 3 * (int)runtime.weapons[WEAPON_FLATLINE].evo.shell_variant;
     write_netvar(vm, plugin.net.body, &body, sizeof(body));
 }
 static bool recoil_clip_edge(void *weapon, int clip)
@@ -2847,7 +2793,7 @@ static void SDK_THISCALL hook_calc_viewmodel_view(void *self, void *owner, const
     lock_plugin();
     const bool ours = self == plugin.active_ak47_vm && frame_owner_current();
     if (ours) enforce_ads_sequence(self);
-    if (ours && !active_r99)
+    if (ours && (runtime.active != WEAPON_R99))
         write_evo_model(self);
     VtableEntry *table = vtable_of(self);
     CalcViewModelViewFn original = NULL;
@@ -3101,39 +3047,6 @@ static int cached_evo_core_attachment(void)
     return plugin.evo_core_attach;
 }
 
-static bool normalize_sample(const char *sample, char *path, size_t capacity)
-{
-    if (!sample) return false;
-    sample += strspn(sample, "*#)(@^><~!?");
-    size_t n = 0;
-    while (sample[n]) {
-        if (n == capacity - 1) return false;
-        path[n] = sample[n] == '\\' ? '/' : sample[n];
-        ++n;
-    }
-    path[n] = 0;
-    return true;
-}
-
-static bool deploy_sample(const char *path)
-{
-    return !_stricmp(path, "weapons/rifle_ak47/gunother/rifle_deploy_1.wav") ||
-           !_stricmp(path, "AK47.Deploy");
-}
-
-static bool inspect_sample(const char *path)
-{
-    return !_stricmp(path, "KanouFlatline.Inspect") || !_stricmp(path, "weapons/apex_flatline_toptier_kanou/inspect_basic_new.wav");
-}
-
-static bool gun_sample(const char *path)
-{
-    return !_stricmp(path, "weapons/rifle_ak47/gunfire/rifle_fire_1.wav") ||
-           !_stricmp(path, "weapons/rifle_ak47/gunfire/rifle_fire_1_incendiary.wav") ||
-           !_stricmp(path, "weapons/apex_flatline_toptier_kanou/gunfire/rifle_fire_2.wav") ||
-           !_stricmp(path, "weapons/apex_flatline_toptier_kanou/gunfire/rifle_fire_3.wav");
-}
-
 /* All producers hold lock, including callbacks from engine sound dispatch.
    Do not mute a shot until the renderer actually accepted the command. */
 enum { FB_NOT_READY=1, FB_INACTIVE=2, FB_REMOTE=4, FB_CLIP=8, FB_FULL=16 };
@@ -3174,7 +3087,7 @@ static bool start_inspect(float volume, ULONGLONG now, const char *source)
 
 static bool replace_inspect(void *self, void *filter, int ent, float volume)
 {
-    if (!audio_rt.local_active_ak47 || !ads_config_indep_gunfire_get() ||
+    if (!audio_rt.local_active_ak47 || !ads_config_indep_gunfire_get(WEAPON_FLATLINE) ||
         self != plugin.sound || !flatline_audio_is_ready()) return false;
     const ULONGLONG now = GetTickCount64();
     if (!audio_rt.last_drawn_ms || now - audio_rt.last_drawn_ms > 250) return false;
@@ -3189,10 +3102,8 @@ static bool replace_r99_shot(void *self, void *filter, int ent, float soundtime)
     ULONGLONG now = GetTickCount64();
     audio_rt.last_capture = now;
     ++audio_rt.plays;
-    const bool prev_r99 = ads_select_r99(true);
-    const bool indep_on = ads_config_indep_gunfire_get();
-    const bool low_ammo = ads_config_low_ammo_cue_get();
-    ads_select_r99(prev_r99);
+    const bool indep_on = ads_config_indep_gunfire_get(WEAPON_R99);
+    const bool low_ammo = ads_config_low_ammo_cue_get(WEAPON_R99);
     if (!audio_rt.local_r99 || !indep_on)
         return fallback_shot(FB_INACTIVE);
     if (self != plugin.sound || (ent != -1 && ent != audio_rt.local_player_index &&
@@ -3236,7 +3147,7 @@ static bool replace_shot(void *self, void *filter, int ent, float soundtime)
     ULONGLONG now = GetTickCount64();
     audio_rt.last_capture = now;
     ++audio_rt.plays;
-    if (!audio_rt.local_active_ak47 || !ads_config_indep_gunfire_get())
+    if (!audio_rt.local_active_ak47 || !ads_config_indep_gunfire_get(WEAPON_FLATLINE))
         return fallback_shot(FB_INACTIVE);
     if (self != plugin.sound || (ent != -1 && ent != audio_rt.local_player_index &&
         (ent <= 0 || ent != audio_rt.local_weapon_entindex))) return fallback_shot(FB_REMOTE);
@@ -3261,7 +3172,7 @@ static bool replace_shot(void *self, void *filter, int ent, float soundtime)
     /* Compare against the previous frame or the previous accepted prediction.
        A smaller count already includes this shot; an unchanged count does not. */
     int rem = cur == 0 || cur < audio_rt.last_clip ? cur : cur - 1;
-    int cue = ads_config_low_ammo_cue_get() ? rem : -1;
+    int cue = ads_config_low_ammo_cue_get(WEAPON_FLATLINE) ? rem : -1;
     audio_rt.low_until=0;
     if (!flatline_audio_trigger_shot_at(cue, soundtime)) {
         // Only the matching clip transition may supply a missing low-ammo cue.
@@ -3329,23 +3240,6 @@ static void sync_deploy(const GameContext *g, bool active, float dt)
     if (changed) deploy.max_gap = dt*1000.f;
 }
 
-static unsigned action_sample(const char *path)
-{
-    if (deploy_sample(path)) return FL_DEPLOY;
-    static const char *const names[][2] = {
-        {"AK47.ClipOut", "weapons/rifle_ak47/gunother/rifle_clip_out_1.wav"},
-        {"AK47.ClipIn", "weapons/rifle_ak47/gunother/rifle_clip_in_1.wav"},
-        {"AK47.ClipLocked", "weapons/rifle_ak47/gunother/rifle_clip_locked_1.wav"},
-        {"KanouFlatline.ReloadCharge", "weapons/apex_flatline_toptier_kanou/reload_charge.wav"},
-        {"AK47.SlideBack", "weapons/rifle_ak47/gunother/rifle_slideback.wav"},
-        {"AK47.SlideForward", "weapons/rifle_ak47/gunother/rifle_slideforward.wav"}
-    };
-    if (_strnicmp(path,"weapons/",8) && _strnicmp(path,"AK47.",5) && _strnicmp(path,"KanouFlatline.",14)) return 0;
-    for (unsigned i=0; i<sizeof(names)/sizeof(names[0]); ++i)
-        if (!_stricmp(path,names[i][0]) || !_stricmp(path,names[i][1])) return FL_OUT+i;
-    return 0;
-}
-
 static bool route_action(void *self, void *filter, int ent, unsigned id, float volume)
 {
     if (self != plugin.sound || !deploy.held || deploy.player <= 0 ||
@@ -3376,12 +3270,12 @@ static bool route_r99_action(void *self, bool local, const GameContext *game, in
     if (self != plugin.sound || plugin.map_transitioning ||
         id < FL_DEPLOY || id > FL_FORWARD || id == FL_CHARGE) return false;
     const GameContext g = *game;
-    if (!local || !g.holding_r99 || g.dead || g.incap || g.local_index <= 0 ||
+    if (!local || (g.weapon_id != WEAPON_R99) || g.dead || g.incap || g.local_index <= 0 ||
         (ent != -1 && (ent <= 0 || (ent != g.local_index && ent != g.weapon_index &&
          ent != (int)(g.viewmodel_handle & 0xfff))))) return false;
     sync_deploy(&g,true,0.f);
     if ((id == FL_LOCK || id == FL_BACK || id == FL_FORWARD) &&
-        ((active_r99 && plugin.ads_weapon == g.active_weapon && plugin.reload_is_tactical) ||
+        (((runtime.active == WEAPON_R99) && plugin.ads_weapon == g.active_weapon && plugin.reload_is_tactical) ||
          g.vm_seq == R99_SEQ_RELOAD_TAC || g.vm_seq == R99_SEQ_RELOAD_TAC_LAYER ||
          vm_overlay_has_active_seq(g.viewmodel,R99_SEQ_RELOAD_TAC,R99_SEQ_RELOAD_TAC_LAYER))) return true;
     ULONGLONG *last = id == FL_DEPLOY ? &deploy.first_ms : &deploy.part_ms[id-FL_OUT];
@@ -3404,15 +3298,15 @@ static bool route_r99_action(void *self, bool local, const GameContext *game, in
 
 // A switch can precede the next frame tick. Never suppress a native sample
 // on the strength of the previous owner's draw heartbeat or dedup window.
-static bool live_audio_owner(bool r99, const void *owner)
+static bool live_audio_owner(WeaponId weapon, const void *owner)
 {
     if (!owner || plugin.map_transitioning) return false;
     const GameContext g = game_context();
     return !g.dead && !g.incap && g.active_weapon == owner &&
-           (r99 ? g.holding_r99 : g.holding_ak47);
+           weapon != WEAPON_NONE && g.weapon_id == weapon;
 }
 
-static void dispatch_sample(bool (*owns)(bool,const void *), void *self, void *filter, int ent, int channel,
+static void dispatch_sample(bool (*owns)(WeaponId,const void *), void *self, void *filter, int ent, int channel,
     const char *sample, float volume, int level, int flags, int pitch, const void *origin,
     const void *direction, void *origins, int update, float time, int speaker)
 {
@@ -3430,7 +3324,7 @@ static void dispatch_sample(bool (*owns)(bool,const void *), void *self, void *f
         const bool handled = play && route_r99_action(self,local,&g,ent,r99_id,volume);
         static unsigned seen;
         const unsigned bit = 1u << (r99_id-FL_DEPLOY + (handled ? 0 : 8));
-        if (g.holding_r99 && (!(seen & bit) || verbose_log)) {
+        if ((g.weapon_id == WEAPON_R99) && (!(seen & bit) || verbose_log)) {
             seen |= bit;
             log_line("R99Audio sample=%s ent=%d flags=%d vol=%.3f local=%d seq=%d tac=%d handled=%d",
                      sample,ent,flags,volume,local,g.vm_seq,plugin.reload_is_tactical,handled);
@@ -3441,17 +3335,17 @@ static void dispatch_sample(bool (*owns)(bool,const void *), void *self, void *f
     unsigned action = valid ? action_sample(path) : 0;
     if (action && !(flags & (1 | 2 | 4 | 32)) && isfinite(volume) && volume > 0) {
         lock_plugin();
-        const bool handled = !active_r99 && owns(false,deploy.held) && route_action(self, filter, ent, action, volume);
+        const bool handled = (runtime.active != WEAPON_R99) && owns(WEAPON_FLATLINE,deploy.held) && route_action(self, filter, ent, action, volume);
         unlock_plugin();
         if (handled) return;
     } else if (valid && inspect_sample(path)) {
         if (flags & 4) {
             lock_plugin();
-            if (audio_rt.local_active_ak47 && owns(false,audio_rt.weapon)) stop_inspect_if_playing();
+            if (audio_rt.local_active_ak47 && owns(WEAPON_FLATLINE,audio_rt.weapon)) stop_inspect_if_playing();
             unlock_plugin();
         } else if (!(flags & (1 | 2 | 4 | 32)) && isfinite(volume) && volume > 0) {
             lock_plugin();
-            bool handled = audio_rt.local_active_ak47 && owns(false,audio_rt.weapon) && replace_inspect(self, filter, ent, volume);
+            bool handled = audio_rt.local_active_ak47 && owns(WEAPON_FLATLINE,audio_rt.weapon) && replace_inspect(self, filter, ent, volume);
             unlock_plugin();
             if (handled) return;
         }
@@ -3461,7 +3355,7 @@ static void dispatch_sample(bool (*owns)(bool,const void *), void *self, void *f
             atomic_fetch_add(&audio_rt.ctrl_filtered, 1);
         } else {
             lock_plugin();
-            bool handled = audio_rt.local_r99 && owns(true,audio_rt.weapon) && replace_r99_shot(self, filter, ent, time);
+            bool handled = audio_rt.local_r99 && owns(WEAPON_R99,audio_rt.weapon) && replace_r99_shot(self, filter, ent, time);
             unlock_plugin();
             if (handled) return;
         }
@@ -3471,7 +3365,7 @@ static void dispatch_sample(bool (*owns)(bool,const void *), void *self, void *f
             atomic_fetch_add(&audio_rt.ctrl_filtered, 1);
         } else {
             lock_plugin();
-            bool handled = audio_rt.local_active_ak47 && owns(false,audio_rt.weapon) && replace_shot(self, filter, ent, time);
+            bool handled = audio_rt.local_active_ak47 && owns(WEAPON_FLATLINE,audio_rt.weapon) && replace_shot(self, filter, ent, time);
             unlock_plugin();
             if (handled) return;
         }
@@ -3514,7 +3408,7 @@ static void report_audio(ULONGLONG now, float vol, float gain)
     if (!init && !burst && !reopened) return;
     FlAudioDiag d;
     flatline_audio_get_diag(&d);
-    int preset = ads_config_gunfire_preset_get();
+    int preset = ads_config_gunfire_preset_get(frame_settings());
     if (init || reopened) {
         audio_rt.logged_audio_generation = generation;
         log_line("KanouayaAudio output generation=%u reconnects=%u ready=%d mix_hz=%u r99_pack=%d",
@@ -3574,13 +3468,13 @@ static void sync_audio(const GameContext *g, bool active, bool reload, bool focu
     bool silent = !focused && mute;
     if (!isfinite(vol) || vol < 0) vol = 0;
     if (vol > 2) vol = 2;
-    float gain = silent ? 0 : vol * 1.65f * (ads_config_gunfire_vol_pct_get() / 100.0f);
+    float gain = silent ? 0 : vol * 1.65f * (ads_config_gunfire_vol_pct_get(frame_settings()) / 100.0f);
     flatline_audio_set_master_gain(gain);
     flatline_audio_set_inspect_gain(silent ? 0.0f : vol);
-    flatline_audio_set_evo_gain(silent ? 0.0f : vol * (ads_config_evo_vol_pct_get() / 100.0f));
+    flatline_audio_set_evo_gain(silent ? 0.0f : vol * (ads_config_evo_vol_pct_get(frame_settings()) / 100.0f));
     sync_evo_disabled(g->dead || g->incap);
     report_audio(now, vol, gain);
-    if (!active || blocked || silent || (!g->holding_r99 && !ads_config_indep_gunfire_get()) || g->local_index <= 0) {
+    if (!active || blocked || silent || ((g->weapon_id != WEAPON_R99) && !ads_config_indep_gunfire_get(WEAPON_FLATLINE)) || g->local_index <= 0) {
         deactivate_gunfire_audio();
         return;
     }
@@ -3590,10 +3484,10 @@ static void sync_audio(const GameContext *g, bool active, bool reload, bool focu
     audio_rt.local_player_index = g->local_index;
     audio_rt.local_weapon_entindex = g->weapon_index;
     audio_rt.local_viewmodel_entindex = (int)(g->viewmodel_handle & 0xfff);
-    audio_rt.local_active_ak47 = !g->holding_r99;
-    audio_rt.local_r99 = g->holding_r99;
+    audio_rt.local_active_ak47 = (g->weapon_id != WEAPON_R99);
+    audio_rt.local_r99 = (g->weapon_id == WEAPON_R99);
     audio_rt.shoulder_active_ms = plugin.shoulder ? now : 0;
-    if (g->holding_r99) {
+    if (g->weapon_id == WEAPON_R99) {
         const bool lmb_down = focused && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
         if (audio_rt.r99_lmb_was_down && !lmb_down) {
             audio_rt.last_shot = 0;
@@ -3608,7 +3502,7 @@ static void sync_audio(const GameContext *g, bool active, bool reload, bool focu
             /* Always trigger empty-mag clink even if L4D2 auto-reload starts on the same frame.
                Guarded by last_clip<=3 so mid-mag tactical reload (which zeros m_iClip1) never misfires. */
             audio_rt.r99_empty_sent = true;
-            r99_audio_empty_stop(ads_config_low_ammo_cue_get());
+            r99_audio_empty_stop(ads_config_low_ammo_cue_get(WEAPON_R99));
             audio_rt.hints = reload ? 1u : 0u;
         }
         if (!(audio_rt.last_shot && now - audio_rt.last_shot < 50u && g->weapon_clip > audio_rt.last_clip))
@@ -3627,7 +3521,7 @@ static void sync_audio(const GameContext *g, bool active, bool reload, bool focu
 
 static bool inspect_slot(int seq)
 {
-    return (!active_r99 && seq == VM_SEQ_FIDGET) || seq == VM_SEQ_ITEM_LOOP || seq == VM_SEQ_ITEM_LOOP_LAYER;
+    return ((runtime.active != WEAPON_R99) && seq == VM_SEQ_FIDGET) || seq == VM_SEQ_ITEM_LOOP || seq == VM_SEQ_ITEM_LOOP_LAYER;
 }
 
 // Locate the retail lookat controller via its module-owned sway ConVar, not
@@ -3706,8 +3600,8 @@ static bool vm_cycle(const void *vm, float *cycle)
 // Only normalize the frame-local copy, never write a predicted base sequence.
 static bool melee_sequence(int seq)
 {
-    return seq == (active_r99 ? R99_SEQ_MELEE : VM_SEQ_MELEE) ||
-           seq == (active_r99 ? R99_SEQ_MELEE_LAYER : VM_SEQ_MELEE_LAYER);
+    return seq == ((runtime.active == WEAPON_R99) ? R99_SEQ_MELEE : VM_SEQ_MELEE) ||
+           seq == ((runtime.active == WEAPON_R99) ? R99_SEQ_MELEE_LAYER : VM_SEQ_MELEE_LAYER);
 }
 
 // A completed shove must not cancel every later lookat on overlay zero.
@@ -3716,7 +3610,7 @@ static int motion_sequence(const GameContext *game)
     int seq = game->vm_seq;
     float cycle;
     if ((inspect_slot(seq) || melee_sequence(seq)) &&
-        vm_cycle(game->viewmodel, &cycle) && cycle >= .999f) return active_r99 ? R99_SEQ_IDLE : VM_SEQ_IDLE;
+        vm_cycle(game->viewmodel, &cycle) && cycle >= .999f) return (runtime.active == WEAPON_R99) ? R99_SEQ_IDLE : VM_SEQ_IDLE;
     return seq;
 }
 
@@ -3733,7 +3627,7 @@ static bool tick_inspect(const GameContext *game, bool active, bool clip_shot, b
     }
     if (active && game->viewmodel &&
         !vm_overlay_track(game->viewmodel, VM_SEQ_ITEM_LOOP, VM_SEQ_ITEM_LOOP_LAYER, &layer))
-        if (!active_r99) vm_overlay_track(game->viewmodel, VM_SEQ_FIDGET, VM_SEQ_FIDGET, &layer);
+        if ((runtime.active != WEAPON_R99)) vm_overlay_track(game->viewmodel, VM_SEQ_FIDGET, VM_SEQ_FIDGET, &layer);
 
     // Snapshot before cancellation: a prediction replay of this exact layer
     // must not look like a new launch, even if there was no idle sample.
@@ -3771,7 +3665,7 @@ static bool tick_inspect(const GameContext *game, bool active, bool clip_shot, b
     // The first draw after a menu/weapon transition may follow this tick.
     // Keep just this entry eligible, never re-arm on a held sequence or after STOP.
     if (!in_inspect_anim || (!audio_rt.local_active_ak47 && !audio_rt.local_r99) || audio_rt.inspect_playing ||
-        (!audio_rt.local_r99 && !ads_config_indep_gunfire_get())) {
+        (!audio_rt.local_r99 && !ads_config_indep_gunfire_get(WEAPON_FLATLINE))) {
         audio_rt.inspect_pending_until = 0;
         return inspecting;
     }
@@ -3780,7 +3674,7 @@ static bool tick_inspect(const GameContext *game, bool active, bool clip_shot, b
     if (now > audio_rt.inspect_pending_until) {
         audio_rt.inspect_pending_until = 0;
         log_line("KanouayaAudio inspect expired seq=%d skin=%d drawn=%d ready=%d",
-                 game->vm_seq, plugin.config.skin_variant, audio_rt.last_drawn_ms != 0, (audio_rt.local_r99 ? r99_audio_is_ready() : flatline_audio_is_ready()));
+                 game->vm_seq, runtime.weapons[WEAPON_FLATLINE].config.skin_variant, audio_rt.last_drawn_ms != 0, (audio_rt.local_r99 ? r99_audio_is_ready() : flatline_audio_is_ready()));
         return inspecting;
     }
     if (audio_rt.local_r99 ? (!plugin.shoulder && r99_audio_is_ready()) :
@@ -3789,19 +3683,7 @@ static bool tick_inspect(const GameContext *game, bool active, bool clip_shot, b
     return inspecting;
 }
 
-static void select_weapon(bool r99)
-{
-    ads_select_r99(r99);
-    if (active_r99 == r99) return;
-    active_r99 = r99;
-    if (!r99 || !audio_rt.local_r99) deactivate_gunfire_audio();
-    flatline_audio_set_preset((FlAudioPreset)ads_config_gunfire_preset_get());
-    discard_vfx(false);
-    reset_recoil_tracking();
-    ads_reset(&plugin.ads,slot_config(r99));
-    ads_loco_reset(&loco_rt.state);
-    loco_rt.has_prev_cam = loco_rt.has_prev_view_z = false;
-}
+#include "plugin_transition.inl"
 
 static void report_r99_world(void)
 {
@@ -3810,7 +3692,7 @@ static void report_r99_world(void)
     unsigned path=atomic_load_explicit(&rw_path,memory_order_relaxed);
     const PBRD3D9Stats st=pbr_d3d9_get_r99_stats();
     const unsigned draws=st.world_draws-rw_start_draw;
-    unsigned selection=r99_evo_rt.fx.skin | (r99_evo_rt.evo.stage<<4) | ((unsigned)r99_config.optic<<8);
+    unsigned selection=r99_evo_rt.fx.skin | (runtime.weapons[WEAPON_R99].evo.stage<<4) | ((unsigned)runtime.weapons[WEAPON_R99].config.optic<<8);
     unsigned result=(draws!=0) | (st.world_skin<<1) | ((st.world_models!=0)<<3) |
                     ((st.world_sprites!=0)<<4) | (st.world_ready<<5) | ((st.world_result<0)<<6);
     if(path==rw_last_path && selection==rw_last_selection && result==rw_last_draw) return;
@@ -3818,439 +3700,11 @@ static void report_r99_world(void)
     log_line("R99World path=%05X flags=%08X array=%08X stride=%u ready=%u requested=%u stage=%u optic=%u draws=%u skin=%u models=%u sprites=%u hr=%08lX",
         path,atomic_load_explicit(&rw_flags,memory_order_relaxed),
         atomic_load(&rw_array_flags),atomic_load(&rw_stride),st.world_ready,
-        r99_evo_rt.fx.skin,r99_evo_rt.evo.stage,(unsigned)r99_config.optic,draws,
+        r99_evo_rt.fx.skin,runtime.weapons[WEAPON_R99].evo.stage,(unsigned)runtime.weapons[WEAPON_R99].config.optic,draws,
         st.world_skin,st.world_models,st.world_sprites,(unsigned long)st.world_result);
 }
 
-static void tick_frame(void *view_setup)
-{
-    // A matching view matrix alone cannot distinguish two stationary frames.
-    plugin.ads_bone_corr.valid = false;
-    ++plugin.ads_bone_epoch;
-    const float dt = frame_dt();
-    if (!plugin.netvars_resolved)
-        plugin.netvars_resolved = resolve_netvars();
-    GameContext game = game_context();
-    select_weapon(game.holding_r99);
-    AdsConfig *cfg = slot_config(active_r99);
-    const bool supported = game.holding_ak47 || game.holding_r99;
-    if (plugin.map_transitioning && in_game() && game.player && !game.dead && game.viewmodel && game.active_weapon) {
-        plugin.map_transitioning = false;
-        log_line("map_transitioning cleared on active gameplay frame");
-    }
-    if (supported && game.player)
-        install_effect_hook(plugin.punch_hooks, vtable_of(game.player), PLAYER_GetPunchAngle,
-                            (VtableEntry)hook_player_get_punch_angle, "GetPunchAngle");
-    report_r99_world();
-    const unsigned diag=atomic_load_explicit(&world_diag,memory_order_relaxed);
-    if((diag&7) && (diag&7)!=((diag>>3)&7)) {
-        log_line("WorldPBR candidate=%u bones=%u submitted=%u stage=%u skin=%d",
-                 diag&1,(diag>>1)&1,(diag>>2)&1,plugin.evo.stage,cfg->skin_variant);
-        atomic_fetch_or_explicit(&world_diag,(diag&7)<<3,memory_order_relaxed);
-    }
-    // OverrideView has already applied the native shoulder transform. No VM
-    // camera corrections or latent first-person recoil may cross this boundary.
-    int mode = 0;
-    const bool shoulder = read_cvar_int(plugin.shoulder_cvar, &mode) && mode != 0;
-    if (shoulder != plugin.shoulder) {
-        plugin.shoulder = shoulder;
-        ads_reset(&plugin.ads, cfg);
-        reset_raw_punch_tracking();
-        plugin.last_recoil_ms = 0;
-        loco_rt.muzzle_active = false;
-        shell_eject_pool = (ShellEjectPool){0};
-    r99_muzzle_pool = (R99MuzzlePool){0};
-        vfx_d3d9_discard_viewmodel();
-        log_line("Flatline shoulder=%d camera=%s", shoulder, shoulder ? "native" : "viewmodel");
-    }
-    const bool viewmodel_hooked = !shoulder && supported && hook_viewmodel(game.viewmodel);
-    const bool active = supported && !game.dead && !game.incap && !plugin.map_transitioning;
-    if ((plugin.active_ak47_vm || plugin.reload_active) &&
-        (!active || plugin.ads_weapon != game.active_weapon ||
-         (plugin.active_ak47_vm && (plugin.active_ak47_vm != game.viewmodel ||
-                                   plugin.active_model != game.model ||
-                                   plugin.active_vm_handle != game.viewmodel_handle))))
-        discard_vfx(false);
-    if (active) game.vm_seq = motion_sequence(&game);
-    const bool in_reload_state = active && (game.in_reload ||
-        game.vm_seq == VM_SEQ_RELOAD || game.vm_seq == VM_SEQ_RELOAD_LAYER ||
-        game.vm_seq == (active_r99 ? R99_SEQ_RELOAD_TAC : VM_SEQ_RELOAD_TAC) ||
-        game.vm_seq == (active_r99 ? R99_SEQ_RELOAD_TAC_LAYER : VM_SEQ_RELOAD_TAC_LAYER) || game.vm_overlay_reload);
-    plugin.hipfire_suppress_jolt = in_reload_state || game.vm_overlay_melee ||
-                                  melee_sequence(game.vm_seq);
-    if (in_reload_state && !plugin.reload_active) {
-        // Retail prediction has normally already emptied m_iClip1 by OverrideView.
-        int pre_reload_clip = 0;
-        if (game.weapon_clip > 0) {
-            pre_reload_clip = game.weapon_clip;
-        } else if (game.active_weapon == plugin.recoil_weapon && plugin.last_weapon_clip >= 0) {
-            pre_reload_clip = plugin.last_weapon_clip - plugin.shots_since_tick;
-            if (pre_reload_clip < 0)
-                pre_reload_clip = 0;
-        }
-        plugin.reload_active = true;
-        plugin.reload_is_tactical = cfg->tactical_reload && pre_reload_clip > 0;
-        plugin.reload_tactical_logged = false;
-        TRACE_LOG("reload start clip=%d pre_clip=%d shots=%d tactical_opt=%d mode=%s",
-                 game.weapon_clip, pre_reload_clip, plugin.shots_since_tick, cfg->tactical_reload,
-                 plugin.reload_is_tactical ? "tactical" : "empty");
-    } else if (!in_reload_state) {
-        plugin.reload_active = false;
-        plugin.reload_is_tactical = false;
-        plugin.reload_tactical_logged = false;
-    }
-    plugin.active_ak47_vm = active && viewmodel_hooked ? game.viewmodel : NULL;
-    plugin.active_arms_vm = plugin.active_ak47_vm ? game.arms_vm : NULL;
-    plugin.active_arms_source = plugin.active_arms_vm ? game.arms_source : NULL;
-    plugin.ads_player = active ? game.player : NULL;
-    plugin.ads_weapon = active ? game.active_weapon : NULL;
-    if (!active_r99) track_pbr_ammo(plugin.ads_weapon, game.weapon_clip);
-    plugin.active_model = plugin.active_ak47_vm ? game.model : NULL;
-    plugin.active_vm_handle = game.viewmodel_handle;
-    plugin.active_weapon_handle = game.weapon_handle;
-    plugin.active_model_index = game.model_index;
-    if (!active_r99 && plugin.evo_core_model != plugin.active_model)
-        cached_evo_core_attachment();
-    // These are only rejection hints. A candidate is revalidated under lock.
-    atomic_store_explicit(&plugin.fast_vm_renderable, entity_renderable(plugin.active_ak47_vm), memory_order_relaxed);
-    atomic_store_explicit(&plugin.fast_arms_renderable, entity_renderable(plugin.active_arms_vm), memory_order_relaxed);
-    const bool focused = game_foreground();
-    const bool blocked = game_ui_blocked();
-    // The post-menu input debounce is not proof that the game is still paused.
-    // Keep ADS/optic keys blocked without tearing down current audio and visibility.
-    const bool ui_blocked = !focused || blocked || GetTickCount64() < plugin.hud_block_until;
-    sync_deploy(&game, active, dt);
-    sync_audio(&game, active, in_reload_state, focused, blocked);
-    bool player_on_ground = true, player_flag_ducking = false;
-    int player_flags = 0;
-    if (game.player && read_netvar(game.player, loco_rt.net_flags, &player_flags, sizeof(player_flags))) {
-        player_on_ground = (player_flags & 1) != 0;
-        player_flag_ducking = (player_flags & 2) != 0;
-    }
-    const AdsInput input = {
-        .dt = dt,
-        .ads_key_down = focused && (GetAsyncKeyState(cfg->ads_vk) & 0x8000) != 0,
-        .optic_key_down = focused && (GetAsyncKeyState(cfg->optic_vk) & 0x8000) != 0,
-        .holding_ak47 = plugin.active_ak47_vm != NULL,
-        .in_reload = in_reload_state,
-        .vm_seq = (game.vm_overlay_melee && !melee_sequence(game.vm_seq)) ?
-                  (active_r99 ? R99_SEQ_MELEE_LAYER : VM_SEQ_MELEE_LAYER) : game.vm_seq,
-        .incap = game.incap,
-        .dead = game.dead,
-        .ui_blocked = ui_blocked,
-        .shove_key_down = focused && !ui_blocked && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0,
-        .airborne = !player_on_ground
-    };
-    if (!active) {
-        defer_pending();
-        r99_defer_pending();
-    } else if (active_r99) {
-        defer_pending();
-        if (r99_evo_rt.deferred_trigger != EVO_TRIGGER_NONE) {
-            const EvoTrigger trigger = r99_evo_rt.deferred_trigger;
-            r99_evo_rt.deferred_trigger = EVO_TRIGGER_NONE;
-            if (trigger == EVO_TRIGGER_LEVELUP && r99_evo_rt.evo.stage >= 1)
-                r99_panel_on_stage(&r99_evo_rt.panels, r99_evo_rt.evo.stage - 1, r99_evo_rt.evo.stage);
-            r99_queue_stage_fx(game, trigger);
-        }
-    } else {
-        r99_defer_pending();
-        if (evo_rt.evo_deferred_trigger != EVO_TRIGGER_NONE) {
-            const EvoTrigger trigger = evo_rt.evo_deferred_trigger;
-            evo_rt.evo_deferred_trigger = EVO_TRIGGER_NONE;
-            queue_stage_fx(game, trigger);
-        }
-    }
-    evo_tick(&plugin.evo, dt);
-    evo_tick(&r99_evo_rt.evo, dt);
-    game.shove_pressed = input.shove_key_down && !plugin.ads.prev_shove_key;
-    const AdsEvents edges = ads_tick(&plugin.ads, cfg, input);
-    const bool clip_shot = active && !in_reload_state && recoil_clip_edge(game.active_weapon, game.weapon_clip);
-    if (game.player && !plugin.map_transitioning) {
-        EvoWaiting *wq = active_r99 ? &r99_evo_rt.waiting_si : &waiting_si;
-        if (wq->count && (supported || mounted_view(active_r99))) {
-            EvoUnverified ready;
-            uint64_t now = GetTickCount64();
-            while (evo_due_special(wq, now, &ready)) {
-                const EvoVictim victim = ready.victim;
-                EvoState *te = active_r99 ? &r99_evo_rt.evo : &plugin.evo;
-                const uint64_t before = te->score;
-                EvoDecision decision;
-                const EvoTrigger resolved = credit_evo_for(active_r99, game, EVO_KILL_SPECIAL, victim,
-                                                           EVO_SOURCE_PLAYER_DEATH, &decision, false, ready.feedback_sent);
-                if (diag_allow(true))
-                    log_line("EvoDiag event=si_resolved local=1 result=%s entity=%d before=%" PRIu64
-                             " after=%" PRIu64 " action=%s%s",
-                             decision == EVO_DUPLICATE ? "duplicate" : "credited", victim.entity_id,
-                             before, te->score, trigger_name(resolved), active_r99 ? " r99=1" : "");
-                const uint64_t credit=GetTickCount64();
-                log_line("LYT timing identity_ms=%" PRIu64 " credit_ms=%" PRIu64 " elapsed_ms=%" PRIu64,
-                         ready.at,credit,credit-ready.at);
-            }
-        }
-    }
-    lyt_tick(game, active, clip_shot);
-    const float raw_pitch = game.punch_angle[0];
-    const bool punch_shot = active && !plugin.hipfire_suppress_jolt && game.has_punch &&
-        recoil_pitch_edge(raw_pitch, !player_on_ground || plugin.ads.airborne_recoil_timer > 0.0f);
-    const bool inspecting = tick_inspect(&game, active, clip_shot, punch_shot, in_reload_state, GetTickCount64());
-    plugin.r99_rapid_animation = active_r99 && (in_reload_state || inspecting || game.vm_overlay_melee || melee_sequence(game.vm_seq));
-    if (game.holding_ak47 && game.local_index > 0) {
-        prepare_sounds();
-        prepare_flatline_materials();
-    }
-    if (active_r99 && game.local_index > 0) {
-        const PBRD3D9Stats rstats = pbr_d3d9_get_r99_stats();
-        const bool hide_v_lens = use_d3d9_vfx() && plugin.d3d9_was_active &&
-                                 rstats.ready && !rstats.failed && r99_config.optic == 1;
-        sync_r99_lens_alpha(plugin.active_model ? plugin.active_model : game.active_weapon, hide_v_lens);
-    } else if (r99_lens_alpha_state == 1) {
-        sync_r99_lens_alpha(r99_lens_model, false);
-    }
-    if (!active_r99 && clip_shot)
-        play_low_ammo_for_clip(game.weapon_clip);
-    const ULONGLONG frame_now = GetTickCount64();
-    if (clip_shot || punch_shot)
-        trigger_recoil_once(frame_now);
-    if (!active || !viewmodel_hooked) {
-        ads_loco_reset(&loco_rt.state);
-        loco_rt.has_prev_cam = false;
-        loco_rt.has_prev_view_z = false;
-    } else {
-        float vel[3] = {0};
-        bool have_vel = read_netvar(game.player, loco_rt.net_vel, vel, sizeof(vel)) &&
-                        isfinite(vel[0]) && isfinite(vel[1]);
-        if (!have_vel || !isfinite(vel[2])) vel[2]=0;
-        if (!have_vel && plugin.camera_valid && loco_rt.has_prev_cam && dt > 1e-4f && dt < 0.25f) {
-            const float vx = (plugin.cam_origin[0] - loco_rt.prev_cam[0]) / dt;
-            const float vy = (plugin.cam_origin[1] - loco_rt.prev_cam[1]) / dt;
-            if (isfinite(vx) && isfinite(vy) && vx * vx + vy * vy < 900.0f * 900.0f) {
-                vel[0] = vx;
-                vel[1] = vy;
-                have_vel = true;
-            }
-        }
-        if (plugin.camera_valid) {
-            memcpy(loco_rt.prev_cam, plugin.cam_origin, sizeof(loco_rt.prev_cam));
-            loco_rt.has_prev_cam = true;
-        } else {
-            loco_rt.has_prev_cam = false;
-        }
-        bool on_ground = player_on_ground, ducking = player_flag_ducking;
-        unsigned char duck_trans = 0, duck_held = 0;
-        const bool have_trans = read_netvar(game.player, loco_rt.net_ducking, &duck_trans, sizeof(duck_trans));
-        const bool have_held = read_netvar(game.player, loco_rt.net_ducked, &duck_held, sizeof(duck_held));
-        float view_z = 0.0f;
-        const bool have_vz = read_netvar(game.player, loco_rt.net_view_z, &view_z, sizeof(view_z)) && isfinite(view_z);
-        if (have_trans || have_held) {
-            // Source 1 CGameMovement::Duck updates m_bDucking & m_bDucked together in CPlayerLocalData.
-            // During transition (m_bDucking == 1), prefer view_z direction so 1-frame FL_DUCKING skew
-            // never flip-flops crouch; fall back to !m_bDucked on frame 1 before view_z shifts.
-            const bool eff_held = (have_held && duck_held == 1) || ducking;
-            const bool eff_trans = have_trans && duck_trans == 1;
-            if (!eff_trans) {
-                ducking = eff_held;
-            } else if (have_vz && loco_rt.has_prev_view_z && fabsf(view_z - loco_rt.prev_view_z) > 0.02f) {
-                ducking = view_z < loco_rt.prev_view_z;
-            } else {
-                ducking = !(have_held && duck_held == 1);
-            }
-        }
-        int duck_bits = 0;
-        if (!ui_blocked && read_netvar(loco_rt.duck_button, 8, &duck_bits, sizeof(duck_bits)) &&
-            (duck_bits & 3) != 0)
-            ducking = true;
-        if (have_vz) {
-            loco_rt.prev_view_z = view_z;
-            loco_rt.has_prev_view_z = true;
-        } else {
-            loco_rt.has_prev_view_z = false;
-        }
-        for(int i=0;i<3;i++) shell_eject_pool.player[i]=have_vel?vel[i]:0;
-        float vel_fwd = 0.0f, vel_right = 0.0f, speed_xy = 0.0f;
-        if (have_vel && plugin.camera_valid) {
-            const float yaw = plugin.cam_angles[1] * 0.017453292519943295f;
-            const float cy = cosf(yaw), sy = sinf(yaw);
-            vel_fwd = vel[0] * cy + vel[1] * sy;
-            vel_right = vel[0] * sy - vel[1] * cy;
-            speed_xy = sqrtf(vel[0] * vel[0] + vel[1] * vel[1]);
-        }
-        const int dep_seq = active_r99 ? R99_SEQ_DEPLOY : ADS_VM_DEPLOY;
-        const int dep_layer_seq = active_r99 ? R99_SEQ_DEPLOY_LAYER : ADS_VM_DEPLOY_LAYER;
-        bool in_deploy = game.vm_overlay_deploy;
-        float deploy_cycle = game.vm_deploy_cycle;
-        if (!in_deploy && (game.vm_seq == dep_seq || game.vm_seq == dep_layer_seq)) {
-            in_deploy = true;
-            if (!vm_cycle(game.viewmodel, &deploy_cycle))
-                deploy_cycle = 0.0f;
-        }
-        // Keep deploy raise/rack clean through 76% cycle; hand off into sprint/crouch on the final 24% settle tail.
-        const bool deploy_blocking = in_deploy && deploy_cycle < 0.76f;
-        const bool deploy_handoff = in_deploy && deploy_cycle >= 0.76f;
-        const bool loco_valid_seq = in_deploy || (active_r99 ?
-            (game.vm_seq == R99_SEQ_IDLE || game.vm_seq == R99_SEQ_FIRE || game.vm_seq == R99_SEQ_FIRE_LAYER ||
-             game.vm_seq == R99_SEQ_FIRE_VAR1 || game.vm_seq == R99_SEQ_FIRE_VAR1_LAYER || game.vm_seq < 0) :
-            (game.vm_seq == VM_SEQ_IDLE || game.vm_seq == VM_SEQ_FIRE ||
-             game.vm_seq == VM_SEQ_FIRE_LAYER || game.vm_seq == VM_SEQ_FIRE_VAR1 ||
-             game.vm_seq == VM_SEQ_FIRE_VAR1_LAYER || game.vm_seq == VM_SEQ_FIRE_VAR2 ||
-             game.vm_seq == VM_SEQ_FIRE_VAR2_LAYER || game.vm_seq < 0));
-        const bool recent_shot = plugin.ads.jolt_burst_timer < 0.28f ||
-            (plugin.last_recoil_ms && frame_now >= plugin.last_recoil_ms &&
-             frame_now - plugin.last_recoil_ms < 280);
-        const bool sprint_blocked = !loco_valid_seq || in_reload_state || plugin.hipfire_suppress_jolt ||
-            inspecting || recent_shot || plugin.ads.aiming || plugin.ads.eased > 0.01f ||
-            plugin.ads.shove_grace_timer > 0.0f;
-        // Hipfire shooting stays crouched (authentic Apex behavior); ADS crossfades via hip_w.
-        const bool crouch_blocked = !loco_valid_seq || deploy_blocking || in_reload_state || plugin.hipfire_suppress_jolt ||
-            inspecting || plugin.ads.shove_grace_timer > 0.0f;
-        tick_weapon_motion(&loco_rt.state, (AdsLocoInput){
-            .dt = dt,
-            .vel_fwd = vel_fwd,
-            .vel_right = vel_right,
-            .speed_xy = speed_xy,
-            .on_ground = on_ground,
-            .ducking = ducking,
-            .sprint_enabled = ads_config_sprint_anim_get(),
-            .sprint_blocked = sprint_blocked,
-            .deploy_active = deploy_blocking,
-            .deploy_handoff = deploy_handoff,
-            .crouch_enabled = ads_config_crouch_anim_get(),
-            .crouch_blocked = crouch_blocked,
-            .ads_eased = plugin.ads.eased
-        }, inspecting);
-    }
-    plugin.recoil_weapon = active ? game.active_weapon : NULL;
-    plugin.last_weapon_clip = active ? game.weapon_clip : -1;
-    plugin.shots_since_tick = 0;
-    plugin.has_last_raw_punch = active && game.has_punch;
-    if (plugin.has_last_raw_punch)
-        memcpy(plugin.last_raw_punch, game.punch_angle, sizeof(plugin.last_raw_punch));
-    const bool aim_weapon_active = active && viewmodel_hooked;
-    GetViewAnglesFn get_va = METHOD(GetViewAnglesFn, plugin.engine, ENGINE_GetViewAngles);
-    SetViewAnglesFn set_va = METHOD(SetViewAnglesFn, plugin.engine, ENGINE_SetViewAngles);
-    float applied_aim_delta = 0.0f;
-    if (aim_weapon_active && get_va && set_va && ads_needs_engine_aim_pitch(&plugin.ads)) {
-        float va[3];
-        get_va(plugin.engine, va);
-        if (isfinite(va[0]) && isfinite(va[1]) && isfinite(va[2])) {
-            float new_pitch = va[0];
-            applied_aim_delta = ads_step_engine_aim_pitch(&plugin.ads, va[0], aim_weapon_active, &new_pitch);
-            if (fabsf(applied_aim_delta) > 1e-6f) {
-                va[0] = new_pitch;
-                set_va(plugin.engine, va);
-            } else {
-                applied_aim_delta = 0.0f;
-            }
-        } else {
-            ads_step_engine_aim_pitch(&plugin.ads, 0.0f, false, NULL);
-        }
-    } else if (!aim_weapon_active || !get_va || !set_va) {
-        ads_step_engine_aim_pitch(&plugin.ads, 0.0f, false, NULL);
-    }
-    if (aim_weapon_active && view_setup &&
-        ((game.has_punch && (game.punch_angle[0] != 0 || game.punch_angle[1] != 0 || game.punch_angle[2] != 0)) ||
-         fabsf(applied_aim_delta) > 1e-6f)) {
-        unsigned char *field = (unsigned char *)view_setup + VIEWSETUP_ANGLES_OFFSET;
-        float view_angles[3];
-        if (memory_access(field, sizeof(view_angles), true)) {
-            memcpy(view_angles, field, sizeof(view_angles));
-            ads_apply_view_punch_filter(&plugin.ads, game.has_punch ? game.punch_angle : NULL,
-                                        applied_aim_delta, view_angles);
-            if (verbose_log && get_va && !player_on_ground && raw_pitch < 0.0f) {
-                float engine_angles[3], before;
-                get_va(plugin.engine, engine_angles);
-                memcpy(&before, field, sizeof(before));
-                TRACE_LOG("jump flags=%x offsets=%x/%x clipShot=%d punchShot=%d timer=%.3f ads=%.3f raw=%.3f engineAfter=%.3f delta=%.3f view=%.3f->%.3f",
-                          (unsigned)player_flags, (unsigned)loco_rt.net_flags, (unsigned)plugin.net.punch_angle,
-                          clip_shot, punch_shot, plugin.ads.airborne_recoil_timer, plugin.ads.eased,
-                          raw_pitch, engine_angles[0], applied_aim_delta, before, view_angles[0]);
-            }
-            memcpy(field, view_angles, sizeof(view_angles));
-            memcpy(plugin.cam_angles, view_angles, sizeof(view_angles));
-        }
-    }
-    if (supported && plugin.cvar && GetTickCount64() >= plugin.cvar_retry_after) {
-        for (unsigned i = 0; i < sizeof(plugin.sway_cvars) / sizeof(*plugin.sway_cvars); ++i) {
-            if (!plugin.shoulder_cvar || !plugin.sway_cvars[i].cvar) {
-                bind_ads_cvars(false);
-                break;
-            }
-        }
-    }
-    update_ads_cvars(active && plugin.ads.eased > 0.0001f, inspecting);
-    if (active && !shoulder)
-        enforce_ads_sequence(game.viewmodel);
-    if (active && edges.optic_switched) {
-        if (active_r99 && cfg->optic == 2 && !r99_pbr_has_cro()) cfg->optic = 0;
-        save_config();
-        play_optic_sound(cfg->optic);
-    }
-
-    update_vfx_backend();
-    if (game.holding_r99) {
-        if (!plugin.d3d9_was_active) {
-            int vm_body = cfg->optic == 2 ? 0 : cfg->optic;
-            write_netvar(game.viewmodel,plugin.net.body,&vm_body,sizeof(int));
-        }
-    } else if (game.holding_ak47) {
-        if (!(use_d3d9_vfx() && plugin.d3d9_was_active)) {
-            float shell[3];
-            const float brightness = ads_config_vfx_bright_pct_get() / 100.f;
-            for (int j = 0; j < 3; ++j)
-                shell[j] = plugin.evo.shell_rgb[j] * brightness;
-            update_shell_emission(game.model, shell);
-        }
-        write_evo_model(game.viewmodel);
-    } else {
-        plugin.shell_model = NULL;
-    reset_r99_lens_alpha(false);
-    }
-    if (!plugin.vfx_first_frame_logged) {
-        const VfxD3D9Stats stats = vfx_d3d9_get_stats();
-        if (stats.frames_drawn > 0) {
-            log_line("VFX d3d9 first frame: matrix=%s bones=%d viewport=%ux%u(%.3f..%.3f) verts=%u draws=%u",
-                     stats.last_used_gpu_vp ? "gpu_c8" : "ctx_vp", stats.last_used_bones,
-                     stats.last_vp_w, stats.last_vp_h, stats.last_vp_minz, stats.last_vp_maxz,
-                     stats.last_total_verts, stats.draw_calls);
-            plugin.vfx_first_frame_logged = true;
-        }
-    }
-    if (active) {
-        if (active_r99) {
-            for (unsigned i = 0; i < r99_evo_rt.pending_count; ++i) {
-                const R99PendingFx *fx = &r99_evo_rt.pending[i];
-                r99_evo_rt.fx_trigger=true;
-                r99_play_evo_layers_at(fx->atk_idx, fx->tail_idx, fx->trigger == EVO_TRIGGER_PULSE ? 0.95f : 1.0f);
-            }
-            r99_evo_rt.pending_count = 0;
-        } else {
-            for (unsigned i = 0; i < plugin.pending_count; ++i) {
-                const PendingFx *fx = &plugin.pending[i];
-                plugin.burst_active = true;
-                plugin.burst_handle = game.viewmodel_handle;
-                plugin.burst_started = GetTickCount64();
-                plugin.burst_is_levelup = fx->trigger != EVO_TRIGGER_PULSE;
-                play_evo_sound_at(fx->cue, fx->trigger == EVO_TRIGGER_PULSE ? 0.95f : 1.0f);
-            }
-            plugin.pending_count = 0;
-        }
-        if (viewmodel_hooked && view_setup && plugin.ads.eased > 0.0001f && cfg->fov_zoom) {
-            unsigned char *field = (unsigned char *)view_setup + VIEWSETUP_FOV_OFFSET;
-            float fov;
-            if (memory_access(field, sizeof(fov), true)) {
-                memcpy(&fov, field, sizeof(fov));
-                if (isfinite(fov) && fov > 0.0f && fov < 180.0f) {
-                    fov = ads_compute_fov(fov, plugin.ads.cur_fov_scale, plugin.ads.eased, true);
-                    memcpy(field, &fov, sizeof(fov));
-                }
-            }
-        }
-    }
-    // Pending score changes must reach the panel and particle clocks in the same frame.
-    r99_panel_tick(&r99_evo_rt.panels, r99_evo_rt.evo.stage, dt);
-    r99_vfx_tick_skin(&r99_evo_rt.fx,r99_evo_rt.evo.stage,r99_current_skin(),dt,r99_evo_rt.fx_trigger);
-    r99_evo_rt.fx_trigger=false;
-}
+#include "plugin_frame.inl"
 
 static void SDK_THISCALL hook_override_view(void *self, void *view_setup)
 {
@@ -4272,7 +3726,6 @@ static void SDK_THISCALL hook_override_view(void *self, void *view_setup)
                 plugin.camera_valid &= isfinite(plugin.cam_origin[i]) && isfinite(plugin.cam_angles[i]);
         }
         tick_frame(view_setup);
-        ads_select_r99(false);
         publish_world();
         plugin.frame_running = false;
     }
@@ -4656,22 +4109,22 @@ static void fill_evo_material(PBRFrameSnapshot *s, unsigned skins, ULONGLONG now
     static const float base[4][3] = {
         {.50f,.50f,.50f}, {1.40f,.85f,1.75f}, {2.20f,1.15f,2.80f}, {3.20f,1.55f,4.20f}
     };
-    unsigned stage = plugin.evo.stage;
+    unsigned stage = runtime.weapons[WEAPON_FLATLINE].evo.stage;
     if (stage >= 4) return;
-    float fs = plugin.evo.flow_strength;
+    float fs = runtime.weapons[WEAPON_FLATLINE].evo.flow_strength;
     if (flow->last_ms && now >= flow->last_ms && now - flow->last_ms < 1000)
         flow->phase += (now - flow->last_ms) * .001 * (.20 + .70 * fs + .75 * fs * fs);
     flow->last_ms = now;
     s->time_sec = (float)flow->phase;
     float boost = 0;
-    if (plugin.evo.fx_active)
+    if (runtime.weapons[WEAPON_FLATLINE].evo.fx_active)
         for (int j = 0; j < 3; ++j)
-            boost += (plugin.evo.emission_rgb[j] / base[stage][j] - 1.f) / 3.f;
+            boost += (runtime.weapons[WEAPON_FLATLINE].evo.emission_rgb[j] / base[stage][j] - 1.f) / 3.f;
     boost = fminf(1.f, fmaxf(0.f, boost));
-    s->skin_variant = skins == PBR_SKINS ? plugin.config.skin_variant : 0;
+    s->skin_variant = skins == PBR_SKINS ? runtime.weapons[WEAPON_FLATLINE].config.skin_variant : 0;
     pbr_set_emission(s, stage, boost);
-    s->metal_scale = plugin.config.metal_pct / 100.f;
-    s->gloss_scale = plugin.config.gloss_pct / 100.f;
+    s->metal_scale = runtime.weapons[WEAPON_FLATLINE].config.metal_pct / 100.f;
+    s->gloss_scale = runtime.weapons[WEAPON_FLATLINE].config.gloss_pct / 100.f;
 }
 
 static void fill_pbr(PBRFrameSnapshot *s, const void *model, const void *hdr,
@@ -4690,7 +4143,7 @@ static void fill_pbr(PBRFrameSnapshot *s, const void *model, const void *hdr,
                  stats.rt_w, stats.rt_h, stats.rt_scale, stats.last_host_rt_fmt, stats.last_num_lights,
                  stats.last_light_scale, stats.last_room_luma, stats.last_has_map_cube, stats.last_host_srgb);
         log_line("KanouayaPBR skin=%d warmup_ms=%u hr=%08lx frame_limit=%u->%u latency_hr=%08lx compact_rg=%d",
-                 plugin.config.skin_variant, stats.warmup_ms, stats.warmup_hr,
+                 runtime.weapons[WEAPON_FLATLINE].config.skin_variant, stats.warmup_ms, stats.warmup_hr,
                  stats.prior_latency, stats.current_latency, stats.latency_hr, stats.compact_rg);
         pbr_rt.logged = true;
     }
@@ -4733,7 +4186,7 @@ static void fill_pbr(PBRFrameSnapshot *s, const void *model, const void *hdr,
                 if (!isfinite(s->bones[k][r][c])) return;
     }
     fill_evo_material(s, stats.skin_count, now, &vm_flow);
-    s->optic = (uint8_t)plugin.config.optic;
+    s->optic = (uint8_t)runtime.weapons[WEAPON_FLATLINE].config.optic;
     s->draw_iron_sight = s->optic == ADS_OPTIC_IRON;
     s->active = true;
 }
@@ -4767,11 +4220,11 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
     if (!arms && (audio_rt.local_active_ak47 || audio_rt.local_r99)) audio_rt.last_drawn_ms = GetTickCount64();
     enforce_ads_sequence(vm);
     FlatlineDrawInfo local_info;
-    const bool cro_takeover = !arms && active_r99 && r99_config.optic == 2 && r99_pbr_has_cro() &&
+    const bool cro_takeover = !arms && (runtime.active == WEAPON_R99) && runtime.weapons[WEAPON_R99].config.optic == 2 && r99_pbr_has_cro() &&
         use_d3d9_vfx() && plugin.d3d9_was_active;
     if (!arms && use_d3d9_vfx() && plugin.d3d9_was_active) {
         memcpy(&local_info, info, sizeof(local_info));
-        local_info.body = (active_r99 && r99_config.optic == 2) ? 0 : slot_config(active_r99)->optic;
+        local_info.body = ((runtime.active == WEAPON_R99) && runtime.weapons[WEAPON_R99].config.optic == 2) ? 0 : runtime.weapons[frame_settings()].config.optic;
         info = &local_info;
     }
     const AdsState ads_snap = plugin.ads;
@@ -4782,7 +4235,7 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
     const unsigned epoch = plugin.ads_bone_epoch;
     const AdsBoneCorrection cached = plugin.ads_bone_corr;
     const bool cached_for_vm = cached.valid && cached.vm_handle == handle;
-    const int evo_core_attach = (arms || active_r99) ? 0 : cached_evo_core_attachment();
+    const int evo_core_attach = (arms || (runtime.active == WEAPON_R99)) ? 0 : cached_evo_core_attachment();
     const void *studiohdr;
     memcpy(&studiohdr, (const char *)state + DME_STATE_STUDIOHDR_OFFSET, sizeof(studiohdr));
     char gun_names[MAX_DRAW_BONES][MAX_BONE_NAME_LEN];
@@ -4914,7 +4367,7 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
         if (current)
             plugin.ads_bone_corr.valid = false;
     }
-    if (current && active_r99 && draw_bones && memory_access(studiohdr,R99_VM_HEADER_BYTES,false) &&
+    if (current && (runtime.active == WEAPON_R99) && draw_bones && memory_access(studiohdr,R99_VM_HEADER_BYTES,false) &&
         r99_model_match(studiohdr,false) && memory_access(draw_bones,92*sizeof(Matrix3x4),false)) {
         if(draw_bones!=fixed_bones) {
             memcpy(fixed_bones,draw_bones,92*sizeof(Matrix3x4));
@@ -4946,7 +4399,7 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
         use_d3d9_vfx() && plugin.d3d9_was_active && !plugin.map_transitioning &&
         vfx_d3d9_prepare_snapshot(&snapshot);
     const bool need_shell = submit && shell_eject_pool.pending && !plugin.shoulder;
-    const bool need_r99_muzzle = submit && active_r99 && !plugin.shoulder &&
+    const bool need_r99_muzzle = submit && (runtime.active == WEAPON_R99) && !plugin.shoulder &&
                                  r99_muzzle_has_live(&r99_muzzle_pool, shell_clock_us());
     if (submit) {
         const float muzzle_age = loco_rt.muzzle_active && now >= loco_rt.muzzle_started_ms ?
@@ -4959,7 +4412,7 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
             loco_rt.muzzle_active = false;
         }
     }
-    if (submit && active_r99) {
+    if (submit && (runtime.active == WEAPON_R99)) {
         static bool r99_pbr_logged = false, r99_pbr_fail_logged = false;
         const PBRD3D9Stats rstats = pbr_d3d9_get_r99_stats();
         if (rstats.failed && !r99_pbr_fail_logged) {
@@ -4982,7 +4435,7 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
         snapshot.material_only = false;
         if (!(flags & 0x80) && memory_access(studiohdr,R99_VM_HEADER_BYTES,false) &&
             r99_model_match(studiohdr,false) && memory_access(draw_bones,92*sizeof(Matrix3x4),false)) {
-            if (r99_pbr_pose(&snapshot.pbr,draw_bones,NULL,false,r99_config.optic)) {
+            if (r99_pbr_pose(&snapshot.pbr,draw_bones,NULL,false,runtime.weapons[WEAPON_R99].config.optic)) {
                 // r99_pbr_pose clears has_ammo on every pose; never cache across weapons.
                 int live_clip;
                 if (!snapshot.pbr.world && snapshot.pbr.draw_iron_sight && !snapshot.pbr.optic &&
@@ -4994,14 +4447,12 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
                     snapshot.pbr.ammo_max = live_clip > 50 ? live_clip : 50;
                 }
                 snapshot.pbr.skin_variant=r99_evo_rt.fx.skin;
-                snapshot.pbr.main_tint_scale = r99_evo_emissive_scalar_skin(&r99_evo_rt.evo, &r99_evo_rt.panels,r99_evo_rt.fx.skin);
+                snapshot.pbr.main_tint_scale = r99_evo_emissive_scalar_skin(&runtime.weapons[WEAPON_R99].evo, &r99_evo_rt.panels,r99_evo_rt.fx.skin);
                 snapshot.pbr.has_brightness = true;
-                snapshot.pbr.metal_scale = r99_config.metal_pct / 100.f;
-                snapshot.pbr.gloss_scale = r99_config.gloss_pct / 100.f;
-                const bool prev = ads_select_r99(true);
-                snapshot.pbr.dark_bright_scale = ads_config_dark_bright_pct_get() / 100.f;
-                snapshot.pbr.vfx_bright_scale = ads_config_vfx_bright_pct_get() * (1.2f / 100.f);
-                ads_select_r99(prev);
+                snapshot.pbr.metal_scale = runtime.weapons[WEAPON_R99].config.metal_pct / 100.f;
+                snapshot.pbr.gloss_scale = runtime.weapons[WEAPON_R99].config.gloss_pct / 100.f;
+                snapshot.pbr.dark_bright_scale = ads_config_dark_bright_pct_get(WEAPON_R99) / 100.f;
+                snapshot.pbr.vfx_bright_scale = ads_config_vfx_bright_pct_get(WEAPON_R99) * (1.2f / 100.f);
                 snapshot.has_vfx_bright = true;
                 snapshot.vfx_bright_scale = snapshot.pbr.vfx_bright_scale;
                 snapshot.sim.ads_eased = plugin.ads.eased;
@@ -5021,8 +4472,9 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
             plugin.vfx_clock_started = true;
         }
         snapshot.sim.time_sec = (float)((now - plugin.vfx_clock_start) % 4096000) * 0.001f;
-        snapshot.sim.stage = plugin.evo.stage;
+        snapshot.sim.stage = runtime.weapons[WEAPON_FLATLINE].evo.stage;
         snapshot.sim.ads_eased = plugin.ads.eased;
+        snapshot.sim.arc_event = (uint32_t)plugin.burst_started;
         snapshot.sim.burst_age = (float)(now - plugin.burst_started) * 0.001f;
         snapshot.sim.burst_active = plugin.burst_active && snapshot.sim.burst_age < 1.35f &&
                                     plugin.burst_handle == handle;
@@ -5030,9 +4482,9 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
         uint32_t flags;
         memcpy(&flags, (const char *)info + DME_INFO_FLAGS_OFFSET, sizeof(flags));
         snapshot.has_vfx_bright = true;
-        snapshot.vfx_bright_scale = ads_config_vfx_bright_pct_get() / 100.f;
+        snapshot.vfx_bright_scale = ads_config_vfx_bright_pct_get(WEAPON_FLATLINE) / 100.f;
         snapshot.pbr.has_brightness = true;
-        snapshot.pbr.dark_bright_scale = ads_config_dark_bright_pct_get() / 100.f;
+        snapshot.pbr.dark_bright_scale = ads_config_dark_bright_pct_get(WEAPON_FLATLINE) / 100.f;
         snapshot.pbr.vfx_bright_scale = snapshot.vfx_bright_scale;
         if (!(flags & 0x80))
             fill_pbr(&snapshot.pbr, model, studiohdr, draw_bones, now, snapshot.device_generation);
@@ -5062,7 +4514,7 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
             snapshot.sim.cam_forward[i] = -snapshot.view[8 + i];
         }
         const bool r99 = snapshot.pbr.r99;
-        if ((r99 || snapshot.pbr.skin_variant==0) && snapshot.pbr.active && !snapshot.pbr.world) {
+        if (snapshot.pbr.active && !snapshot.pbr.world) {
             // Retail x86 returns Vector via caller-provided storage. Only
             // use contexts validated in verify_sdk, not an unknown wrapper.
             typedef float *(SDK_THISCALL *ToneScale)(void *,float *);
@@ -5076,7 +4528,7 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
             static _Thread_local ULONGLONG next_trace;
             if (verbose_log && GetTickCount64()>=next_trace) {
                 next_trace=GetTickCount64()+500;
-                log_line("%sExposure rgb=%.5f,%.5f,%.5f E=%.5f skin=%u scalar=%.2f", r99?"R99":"RT03",
+                log_line("%sExposure rgb=%.5f,%.5f,%.5f E=%.5f skin=%u scalar=%.2f", r99?"R99":snapshot.pbr.skin_variant?"Flatline":"RT03",
                     rgb[0],rgb[1],rgb[2],snapshot.pbr.vm_camera_scale,
                     snapshot.pbr.skin_variant,snapshot.pbr.main_tint_scale);
             }
@@ -5196,24 +4648,22 @@ static __attribute__((noinline)) void draw_viewmodel_execute(void *self, const v
 // One coherent gameplay sample per tick. Never hold world_lock across engine calls.
 static void publish_world(void)
 {
-    if(!plugin.materials || plugin.map_transitioning || plugin.evo.stage>EVO_MAX_STAGE) {
+    if(!plugin.materials || plugin.map_transitioning || runtime.weapons[WEAPON_FLATLINE].evo.stage>EVO_MAX_STAGE) {
         clear_world();
         return;
     }
     const ULONGLONG now=GetTickCount64();
     WorldFrame f={0};
     f.materials=plugin.materials;
-    f.r99_metal=r99_config.metal_pct/100.f;
-    f.r99_gloss=r99_config.gloss_pct/100.f;
-    const bool previous=ads_select_r99(true);
-    f.r99_dark=ads_config_dark_bright_pct_get()/100.f;
-    f.r99_vfx_bright=ads_config_vfx_bright_pct_get()*(1.2f/100.f);
-    const int r99_threat_mode = ads_config_threat_mode_get();
-    ads_select_r99(previous);
-    f.r99_optic=(uint8_t)r99_config.optic;
-    f.r99_emissive=r99_evo_emissive_scalar_skin(&r99_evo_rt.evo, &r99_evo_rt.panels,r99_evo_rt.fx.skin);
+    f.r99_metal=runtime.weapons[WEAPON_R99].config.metal_pct/100.f;
+    f.r99_gloss=runtime.weapons[WEAPON_R99].config.gloss_pct/100.f;
+    f.r99_dark=ads_config_dark_bright_pct_get(WEAPON_R99)/100.f;
+    f.r99_vfx_bright=ads_config_vfx_bright_pct_get(WEAPON_R99)*(1.2f/100.f);
+    const int r99_threat_mode = ads_config_threat_mode_get(WEAPON_R99);
+    f.r99_optic=(uint8_t)runtime.weapons[WEAPON_R99].config.optic;
+    f.r99_emissive=r99_evo_emissive_scalar_skin(&runtime.weapons[WEAPON_R99].evo, &r99_evo_rt.panels,r99_evo_rt.fx.skin);
     r99_vfx_snapshot(&r99_evo_rt.fx,true,0,&f.r99_fx);
-    f.stage=plugin.evo.stage;
+    f.stage=runtime.weapons[WEAPON_FLATLINE].evo.stage;
     if(!plugin.vfx_clock_started) {
         plugin.vfx_clock_start=now;
         plugin.vfx_clock_started=true;
@@ -5222,10 +4672,10 @@ static void publish_world(void)
     f.burst=plugin.burst_started;
     f.active=plugin.burst_active;
     f.levelup=plugin.burst_is_levelup;
-    memcpy(f.poses,plugin.evo.vent_poses,sizeof(f.poses));
+    memcpy(f.poses,runtime.weapons[WEAPON_FLATLINE].evo.vent_poses,sizeof(f.poses));
     f.pbr.has_brightness=true;
-    f.pbr.dark_bright_scale=ads_config_dark_bright_pct_get()/100.f;
-    f.pbr.vfx_bright_scale=ads_config_vfx_bright_pct_get()/100.f;
+    f.pbr.dark_bright_scale=ads_config_dark_bright_pct_get(WEAPON_FLATLINE)/100.f;
+    f.pbr.vfx_bright_scale=ads_config_vfx_bright_pct_get(WEAPON_FLATLINE)/100.f;
     fill_evo_material(&f.pbr,PBR_SKINS,now,&world_flow);
     AcquireSRWLockExclusive(&world_lock);
     // Publish the material selector and its particle snapshot under the same lock.
@@ -5234,7 +4684,7 @@ static void publish_world(void)
     r99_copy_fx(&world_frame.r99_fx,&f.r99_fx);
     ReleaseSRWLockExclusive(&world_lock);
 
-    const bool th_on = active_r99 && r99_config.optic == 2 && r99_threat_mode != R99_THREAT_OFF &&
+    const bool th_on = (runtime.active == WEAPON_R99) && runtime.weapons[WEAPON_R99].config.optic == 2 && r99_threat_mode != R99_THREAT_OFF &&
         plugin.ads.eased > 0.18f && !plugin.shoulder && plugin.camera_valid &&
         plugin.materials && plugin.entities && r99_pbr_has_cro() && !plugin.map_transitioning;
     AcquireSRWLockExclusive(&threat_lock);
@@ -5340,6 +4790,7 @@ static bool world_state(VfxFrameSnapshot *s, const Matrix3x4 root, ULONGLONG now
     if(!world_pose(s,root,f.poses)) return false;
     s->sim.time_sec=(float)((now>=f.start?now-f.start:0)%4096000)*.001f;
     s->sim.stage=f.stage;
+    s->sim.arc_event=(uint32_t)f.burst;
     s->sim.burst_age=f.active && now>=f.burst ? (float)(now-f.burst)*.001f : 2.f;
     s->sim.burst_active=s->sim.burst_age<1.35f;
     s->sim.burst_is_levelup=f.levelup;
@@ -5839,7 +5290,11 @@ static void SDK_THISCALL hook_DrawModelExecute(void *self, const void *state, co
     if(!world && state && info) {
         const unsigned char *hdr;
         memcpy(&hdr,(const char *)state+DME_STATE_STUDIOHDR_OFFSET,sizeof(hdr));
-        if(hdr && !memcmp(hdr+12,"w_models/weapons/w_smg_a.mdl",sizeof("w_models/weapons/w_smg_a.mdl"))) {
+        // Reject unrelated models with one fixed-size read. The full name,
+        // diagnostics and exact studio signature are still required as before.
+        static const char r99_world_name[] = "w_models/weapons/w_smg_a.mdl";
+        if(hdr && !memcmp(hdr+12,r99_world_name,4) &&
+           !memcmp(hdr+16,r99_world_name+4,sizeof(r99_world_name)-4)) {
             rw_mark(RW_NAME);
             if(memory_access(hdr,R99_WORLD_HEADER_BYTES,false) && r99_model_match(hdr,true)) {
                 rw_mark(RW_MATCH);
@@ -6007,7 +5462,7 @@ static void try_init_runtime(bool defer_client_mode)
         audio_rt.started = true;
         audio_rt.started_ms = GetTickCount64();
         audio_rt.init_logged = false;
-        flatline_audio_start((FlAudioPreset)ads_config_gunfire_preset_get(), log_line);
+        flatline_audio_start((FlAudioPreset)ads_config_gunfire_preset_get(WEAPON_FLATLINE), log_line);
     }
     if (plugin.model_render && !plugin.draw_hook.slot &&
         vtable_hook_install(&plugin.draw_hook, vtable_of(plugin.model_render),
@@ -6090,7 +5545,7 @@ static void SDK_THISCALL on_launch(void *self)
     reset_evo_sound_bags();
     r99_reset_evo_sound_bags();
     log_line("Kanouaya Skin " PLUGIN_VERSION " launch");
-    log_line("Flatline skin restored=%d", plugin.config.skin_variant);
+    log_line("Flatline skin restored=%d", runtime.weapons[WEAPON_FLATLINE].config.skin_variant);
     log_plugin_origin();
     try_init_runtime(false);
     unlock_plugin();
@@ -6211,7 +5666,7 @@ static bool rebind_runtime(bool defer_client_mode)
         if (!managed->suppressed)
             *managed = (ManagedIntCvar){.name = managed->name};
     }
-    ads_reset(&plugin.ads, &plugin.config);
+    ads_reset(&plugin.ads, &runtime.weapons[WEAPON_FLATLINE].config);
     ads_loco_reset(&loco_rt.state);
     loco_rt.net_vel = loco_rt.net_flags = loco_rt.net_ducking = loco_rt.net_ducked = loco_rt.net_view_z = 0;
     loco_rt.has_prev_cam = false;
@@ -6224,635 +5679,14 @@ static bool rebind_runtime(bool defer_client_mode)
     plugin.get_client_mode = NULL;
     plugin.shell_model = NULL;
     reset_r99_lens_alpha(false);
+    reset_flatline_lens_alpha(false);
     plugin.last_frame.QuadPart = 0;
     plugin.precached = 0;
     try_init_runtime(defer_client_mode);
     return plugin.view_hook.slot != NULL;
 }
 
-typedef enum {
-    MENU_ROOT, MENU_FLATLINE, MENU_APPEARANCE, MENU_RECOLOR, MENU_METAL, MENU_GLOSS, MENU_DARK_BRIGHT, MENU_VFX_BRIGHT, MENU_OPTIC, MENU_EVO, MENU_MISC,
-    MENU_AUDIO, MENU_EVO_CUSTOM, MENU_EVO_TIER_PTS, MENU_EVO_COMMON_PTS, MENU_EVO_SPECIAL_PTS, MENU_EVO_BOSS_PTS,
-    MENU_ADS_KEY, MENU_OPTIC_KEY, MENU_GUN_PRESET, MENU_GUN_VOLUME, MENU_EVO_VOLUME,
-    MENU_PAGE_LAST = MENU_EVO_VOLUME
-} HudMenu;
-
-enum {
-    // Page IDs above are also the callback data for navigation.
-    HUD_ADS_MODE = MENU_PAGE_LAST + 1, HUD_FOV,
-    HUD_ADD_SCORE, HUD_RESET_SCORE, HUD_ONE_KILL_EVO, HUD_TACTICAL_RELOAD, HUD_LOW_AMMO_CUE,
-    HUD_SPRINT_ANIM, HUD_CROUCH_ANIM, HUD_KILL_FEEDBACK,
-    HUD_MAX_STAGE_EVO, HUD_START_MAX, HUD_RANDOM_SKIN,
-    HUD_SKIN_CURRENT, HUD_SKIN_HEAT_SINK, HUD_SKIN_HEAVY_METAL, HUD_SKIN_HEAT_WAVE,
-    HUD_APPEARANCE_PRESET_COUNT = (ADS_APPEARANCE_MAX_PCT - ADS_APPEARANCE_MIN_PCT) / ADS_APPEARANCE_STEP_PCT + 1,
-    HUD_METAL_BASE = HUD_SKIN_HEAT_WAVE + 1,
-    HUD_GLOSS_BASE = HUD_METAL_BASE + HUD_APPEARANCE_PRESET_COUNT,
-    HUD_DARK_BASE = HUD_GLOSS_BASE + HUD_APPEARANCE_PRESET_COUNT,
-    HUD_VFX_BASE = HUD_DARK_BASE + HUD_APPEARANCE_PRESET_COUNT,
-    HUD_ADS_KEY_BASE = HUD_VFX_BASE + HUD_APPEARANCE_PRESET_COUNT,
-    HUD_OPTIC_KEY_BASE = HUD_ADS_KEY_BASE + ADS_KEY_COUNT,
-    HUD_GUN_PRESET_BASE = HUD_OPTIC_KEY_BASE + ADS_KEY_COUNT,
-    HUD_GUN_VOLUME_BASE = HUD_GUN_PRESET_BASE + FL_PRESET_COUNT,
-    HUD_EVO_VOLUME_BASE = HUD_GUN_VOLUME_BASE + 9,
-    HUD_POINTS_BASE = HUD_EVO_VOLUME_BASE + 9,
-    HUD_POINT_SLOTS = ADS_EVO_OPTIONS + 4,
-    HUD_ACTION_COUNT = HUD_POINTS_BASE + ADS_EVO_FIELDS * HUD_POINT_SLOTS
-};
-
-static const int evo_vol_options[] = {0, 60, 70, 80, 90, 100, 110, 120, 130};
-static const char *const gun_presets[] = {"01 自然微调", "02 灵动变调", "03 六变体丰富"};
-static const char flatline_title[] = "平行步枪最高段位";
-static const char *const skin_labels[] = {"最高段位", "散热器", "重金属", "过热"};
-static const char *const point_labels[] = {"进化积分", "小丧尸积分", "特感积分", "Tank/女巫积分"};
-
-enum { R99_MENU_FLAG = 0x10000, R99_OPTIC_SWITCH = HUD_ACTION_COUNT, R99_THREAT_MODE_SWITCH };
-static const char r99_title[] = "R-99派对终结者";
-static const char *const r99_skins[] = {"派对终结者","击杀快乐"};
-static const char *const r99_optics_ui[ADS_OPTIC_COUNT] = {"机瞄","1x 经典红点","1x 数字化威胁"};
-static const char *const r99_threat_ui[R99_THREAT_MODES] = {"关闭","全部感染者","仅特感与Boss"};
-
-static int point_delta(unsigned field, unsigned slot)
-{
-    const AdsPointRange *range = &ads_point_ranges[field];
-    const int step = slot < 2 ? range->step : range->large_step;
-    return slot % 2 ? -step : step;
-}
-
-static const char *point_label(char buf[16], unsigned value)
-{
-    if (value == ADS_EVO_BOSS_INSTANT)
-        return "直接进化";
-    snprintf(buf, 16, "%u 分", value);
-    return buf;
-}
-static const char *const optic_names[ADS_OPTIC_COUNT] = {
-    "原配机瞄 (1.15x)", "1x 红点 (1.25x)", "2x HCOG (1.65x)"
-};
-static const char *const ads_key_names[ADS_KEY_COUNT] = {"Mouse5", "Mouse4", "中键", "V", "Alt", "C"};
-static const char *const optic_key_names[ADS_KEY_COUNT] = {"Mouse4", "Mouse5", "B", "T", "N", "中键"};
-
-static unsigned key_index(int key, const int keys[ADS_KEY_COUNT])
-{
-    for (unsigned i = 0; i < ADS_KEY_COUNT; ++i)
-        if (keys[i] == key)
-            return i;
-    return 0;
-}
-
-static const char *make_menu(HudMenu page, bool refresh, const char *notice);
-
-static const char *slot_action(uintptr_t action);
-static const char *__cdecl hud_action(void *data)
-{
-    uintptr_t value = (uintptr_t)data;
-    lock_plugin();
-    try_init_runtime(false);
-    const bool prev = ads_select_r99((value & R99_MENU_FLAG) != 0);
-    const uintptr_t action = value & ~((uintptr_t)R99_MENU_FLAG);
-    const char *menu = (action == MENU_ROOT || mounted_view(ads_is_r99()))
-        ? slot_action(action) : make_menu(MENU_ROOT,true,NULL);
-    ads_select_r99(prev);
-    unlock_plugin();
-    return menu;
-}
-
-static const char *slot_action(uintptr_t action)
-{
-    const bool r99 = ads_is_r99();
-    AdsConfig *cfg = slot_config(r99);
-    bool config_changed = false;
-    const char *notice = NULL;
-    char recolor_notice[64];
-    HudMenu page = MENU_ROOT;
-    plugin.hud_block_until = GetTickCount64() + 250;
-    if (action > MENU_ROOT && action <= MENU_PAGE_LAST) {
-        // Replace the current page: Left4Neko would otherwise pop a stale snapshot.
-        const char *menu = make_menu((HudMenu)action, true, NULL);
-        return menu;
-    }
-
-    switch (action) {
-    case R99_OPTIC_SWITCH:
-        if (!r99) return NULL;
-        cfg->optic = (cfg->optic + 1) % ADS_OPTIC_COUNT;
-        if (cfg->optic == 2 && !r99_pbr_has_cro()) {
-            cfg->optic = 0;
-            notice = "请更新 R-99 材质包至 V3";
-        }
-        if (active_r99) play_optic_sound(cfg->optic);
-        config_changed = true;
-        page = MENU_OPTIC;
-        break;
-    case R99_THREAT_MODE_SWITCH:
-        if (!r99) return NULL;
-        ads_config_threat_mode_set((ads_config_threat_mode_get() + 1) % R99_THREAT_MODES);
-        config_changed = true;
-        page = MENU_OPTIC;
-        break;
-    case HUD_ADS_MODE:
-        cfg->ads_toggle = !cfg->ads_toggle;
-        if (active_r99 == r99) plugin.ads.toggle_latched = false;
-        config_changed = true;
-        page = MENU_OPTIC;
-        break;
-    case HUD_FOV:
-        cfg->fov_zoom = !cfg->fov_zoom;
-        config_changed = true;
-        page = MENU_OPTIC;
-        break;
-    case HUD_ADD_SCORE: {
-        const GameContext game = game_context();
-        EvoState *target_evo = r99 ? &r99_evo_rt.evo : &plugin.evo;
-        const uint64_t before = target_evo->score;
-        const EvoRules rules = current_evo_rules_for(r99);
-        if (target_evo->stage >= EVO_MAX_STAGE && !rules.max_stage_evo)
-            notice = "已满阶段";
-        const EvoTrigger trigger = evo_complete_next_tier(target_evo, &rules);
-        if (r99) {
-            r99_queue_stage_fx(game, trigger);
-            TRACE_LOG("R99 HUD simulate delta=%" PRIu64 " score=%" PRIu64 " stage=%u action=%s",
-                      target_evo->score - before, target_evo->score, target_evo->stage, trigger_name(trigger));
-        } else {
-            queue_stage_fx(game, trigger);
-            log_score("HUD simulate", before, trigger);
-        }
-        page = MENU_EVO;
-        break;
-    }
-    case HUD_RESET_SCORE:
-        flatline_audio_stop_evo();
-        discard_vfx(true);
-        if (r99) {
-            evo_reset_score(&r99_evo_rt.evo);
-            r99_sync_start_stage(false);
-            r99_reset_evo_sound_bags();
-            r99_reset_evo_queue();
-            log_line("R99 HUD score reset level=%s", r99_evo_rt.evo.level_name);
-        } else {
-            memset(&lyt.track, 0, sizeof(lyt.track));
-            lyt.sounds = (LytSounds){0};
-            memset(lyt.settled_feed,0,sizeof(lyt.settled_feed));
-            evo_reset_score(&plugin.evo);
-            sync_start_stage();
-            reset_evo_sound_bags();
-            reset_evo_queue();
-            plugin.shell_model = NULL;
-    reset_r99_lens_alpha(false);
-            log_line("HUD score reset level=%s", plugin.evo.level_name);
-        }
-        page = MENU_EVO;
-        break;
-    case HUD_ONE_KILL_EVO:
-        cfg->one_kill_evo = !cfg->one_kill_evo;
-        config_changed = true;
-        log_line("%sHUD one_kill_evo=%d", r99 ? "R99 " : "", cfg->one_kill_evo);
-        page = MENU_EVO;
-        break;
-    case HUD_START_MAX:
-        ads_chapter_options()->start_max = !ads_chapter_options()->start_max;
-        discard_vfx(true);
-        flatline_audio_stop_evo();
-        if (r99) {
-            r99_evo_rt.pending_count = 0;
-            r99_evo_rt.deferred_trigger = EVO_TRIGGER_NONE;
-            r99_evo_rt.evo.fx_active = false;
-            r99_sync_start_stage(true);
-        } else {
-            plugin.pending_count = 0;
-            evo_rt.evo_deferred_trigger = EVO_TRIGGER_NONE;
-            plugin.evo.fx_active = false;
-            sync_start_stage();
-        }
-        config_changed = true;
-        page = MENU_EVO;
-        break;
-    case HUD_RANDOM_SKIN: {
-        ChapterOptions *opt = ads_chapter_options();
-        const PBRD3D9Stats renderer = pbr_d3d9_get_stats();
-        if (r99 && r99_skin_count()<2) {
-            notice = "请更新 R-99 材质包至 V2";
-        } else if (!r99 && !opt->random_skin && renderer.pack_loaded && renderer.skin_count == 1) {
-            notice = "当前材质包仅支持最高段位，请更新材质包";
-        } else {
-            opt->random_skin = !opt->random_skin;
-            opt->skins_used = 0;
-            if (opt->random_skin && in_game() && !chapter_pending) {
-                if (r99 && r99_evo_rt.evo.level_name[0])
-                    ads_r99_rotate_skin(cfg,r99_skin_count());
-                else if (!r99 && plugin.evo.level_name[0])
-                    rotate_skin();
-            }
-            config_changed = true;
-        }
-        page = MENU_APPEARANCE;
-        break;
-    }
-    case HUD_MAX_STAGE_EVO:
-        ads_config_evo_max_stage_fx_set(!ads_config_evo_max_stage_fx_get());
-        config_changed = true;
-        page = MENU_EVO;
-        break;
-    case HUD_LOW_AMMO_CUE:
-        ads_config_low_ammo_cue_set(!ads_config_low_ammo_cue_get());
-        config_changed = true;
-        log_line("HUD low_ammo_cue=%d", ads_config_low_ammo_cue_get());
-        page = MENU_MISC;
-        break;
-    case HUD_SPRINT_ANIM:
-        ads_config_sprint_anim_set(!ads_config_sprint_anim_get());
-        config_changed = true;
-        log_line("HUD sprint_anim=%d", ads_config_sprint_anim_get());
-        page = MENU_MISC;
-        break;
-    case HUD_CROUCH_ANIM:
-        ads_config_crouch_anim_set(!ads_config_crouch_anim_get());
-        config_changed = true;
-        log_line("HUD crouch_anim=%d", ads_config_crouch_anim_get());
-        page = MENU_MISC;
-        break;
-    case HUD_KILL_FEEDBACK:
-        ads_config_kill_feedback_set(!ads_config_kill_feedback_get());
-        config_changed = true;
-        log_line("HUD kill_feedback=%d", ads_config_kill_feedback_get());
-        page = MENU_MISC;
-        break;
-    case HUD_TACTICAL_RELOAD:
-        cfg->tactical_reload = !cfg->tactical_reload;
-        config_changed = true;
-        log_line("HUD tactical_reload=%d", cfg->tactical_reload);
-        page = MENU_MISC;
-        break;
-    default:
-        if (action >= HUD_SKIN_CURRENT && action <= HUD_SKIN_HEAT_WAVE) {
-            int selected = action - HUD_SKIN_CURRENT;
-            const PBRD3D9Stats renderer = pbr_d3d9_get_stats();
-            if (r99) {
-                if (selected > 1) return NULL;
-                if (selected && r99_skin_count()<2) {
-                    notice = "请更新 R-99 材质包至 V2";
-                } else {
-                    ChapterOptions *opt=ads_chapter_options();
-                    config_changed=cfg->skin_variant!=selected || opt->random_skin;
-                    opt->random_skin=false;
-                    opt->skins_used=0;
-                    cfg->skin_variant=selected;
-                    snprintf(recolor_notice,sizeof(recolor_notice),"当前：%s",r99_skins[selected]);
-                    notice=recolor_notice;
-                }
-            } else if (selected && renderer.pack_loaded && renderer.skin_count == 1) {
-                notice = "当前材质包仅支持最高段位，请更新材质包";
-            } else {
-                config_changed = cfg->skin_variant != selected || ads_chapter_options()->random_skin;
-                ads_chapter_options()->random_skin = false;
-                ads_chapter_options()->skins_used = 0;
-                cfg->skin_variant = selected;
-                atomic_store_explicit(&world_skin, (unsigned)selected, memory_order_relaxed);
-                snprintf(recolor_notice, sizeof(recolor_notice), "当前：%s", skin_labels[selected]);
-                notice = recolor_notice;
-            }
-            page = MENU_RECOLOR;
-        } else if (action >= HUD_METAL_BASE && action < HUD_ADS_KEY_BASE) {
-            const unsigned offset = (unsigned)action - HUD_METAL_BASE;
-            const int pct = ADS_APPEARANCE_MIN_PCT + (int)(offset % HUD_APPEARANCE_PRESET_COUNT) * ADS_APPEARANCE_STEP_PCT;
-            switch (offset / HUD_APPEARANCE_PRESET_COUNT) {
-            case 0: cfg->metal_pct = pct; break;
-            case 1: cfg->gloss_pct = pct; break;
-            case 2: ads_config_dark_bright_pct_set(pct); break;
-            case 3: ads_config_vfx_bright_pct_set(pct); break;
-            }
-            page = MENU_APPEARANCE;
-            config_changed = true;
-        } else if (action >= HUD_POINTS_BASE && action < HUD_ACTION_COUNT) {
-            const unsigned offset = (unsigned)action - HUD_POINTS_BASE;
-            const unsigned field = offset / HUD_POINT_SLOTS;
-            const unsigned slot = offset % HUD_POINT_SLOTS;
-            const unsigned current = ads_config_evo_pts_get(field);
-            unsigned value;
-            if (slot < ADS_EVO_OPTIONS) {
-                value = ads_evo_options[field][slot];
-            } else {
-                const AdsPointRange *range = &ads_point_ranges[field];
-                const int delta = point_delta(field, slot - ADS_EVO_OPTIONS);
-                if (!delta) {
-                    return NULL;
-                }
-                int next = (int)current + delta;
-                // Only the explicit preset enters instant mode. Minus cannot leave it.
-                if (current == ADS_EVO_BOSS_INSTANT && delta < 0)
-                    next = ADS_EVO_BOSS_INSTANT;
-                else if (next < range->step)
-                    next = range->step;
-                else if (next > range->limit)
-                    next = range->limit;
-                value = (unsigned)next;
-            }
-            if (current != value) {
-                ads_config_evo_pts_set(field, value);
-                if (field == ADS_EVO_TIER) {
-                    if (r99) {
-                        evo_sync_tier_pts(&r99_evo_rt.evo, value);
-                        if (r99_evo_rt.evo.stage > r99_evo_rt.panels.stage)
-                            r99_evo_rt.fx_trigger=true;
-                    } else {
-                        evo_sync_tier_pts(&plugin.evo, value);
-                    }
-                }
-                config_changed = true;
-            }
-            page = (HudMenu)(MENU_EVO_TIER_PTS + field);
-        } else if (action >= HUD_ADS_KEY_BASE && action < HUD_POINTS_BASE) {
-            config_changed = true;
-            page = action < HUD_GUN_PRESET_BASE ? MENU_OPTIC : MENU_AUDIO;
-            if (action < HUD_OPTIC_KEY_BASE) {
-                cfg->ads_vk = ads_keys[action - HUD_ADS_KEY_BASE];
-            } else if (action < HUD_GUN_PRESET_BASE) {
-                cfg->optic_vk = optic_keys[action - HUD_OPTIC_KEY_BASE];
-            } else if (action < HUD_GUN_VOLUME_BASE) {
-                const int preset = (int)action - HUD_GUN_PRESET_BASE;
-                ads_config_gunfire_preset_set(preset);
-                flatline_audio_set_preset((FlAudioPreset)preset);
-            } else if (action < HUD_EVO_VOLUME_BASE) {
-                ads_config_gunfire_vol_pct_set(60 + ((int)action - HUD_GUN_VOLUME_BASE) * 10);
-            } else {
-                const int pct = evo_vol_options[action - HUD_EVO_VOLUME_BASE];
-                ads_config_evo_vol_pct_set(pct);
-                if (!pct) flatline_audio_stop_evo();
-            }
-        } else {
-            return NULL;
-        }
-        break;
-    }
-    if (r99 && config_changed && r99_evo_rt.fx.skin!=r99_current_skin()) {
-        r99_vfx_tick_skin(&r99_evo_rt.fx,r99_evo_rt.evo.stage,r99_current_skin(),0,false);
-        publish_world();
-    }
-    if (config_changed && !save_config())
-        notice = "配置保存失败";
-    const char *menu = make_menu(page, true, notice);
-    return menu;
-}
-
-static bool menu_append(size_t *used, const char *format, ...)
-{
-    const size_t remaining = sizeof(hud_menu) - *used;
-    va_list args;
-    va_start(args, format);
-    const int count = vsnprintf(hud_menu + *used, remaining, format, args);
-    va_end(args);
-    if (count < 0 || (size_t)count >= remaining)
-        return false;
-    *used += (size_t)count;
-    return true;
-}
-
-static bool menu_action(size_t *used, unsigned action, const char *format, ...)
-{
-    char label[128];
-    va_list args;
-    va_start(args, format);
-    const int count = vsnprintf(label, sizeof(label), format, args);
-    va_end(args);
-    return count >= 0 && (size_t)count < sizeof(label) &&
-           menu_append(used, "\t\"%s\" { \"callback\" \"0x%X\" \"user_data\" \"0x%X\" }\n",
-                       label, (unsigned)(uintptr_t)hud_action, action | (ads_is_r99() ? R99_MENU_FLAG : 0));
-}
-
-static bool menu_choices(size_t *used, const char *const names[], unsigned count, unsigned selected, unsigned base)
-{
-    for (unsigned i = 0; i < count; ++i)
-        if (!menu_action(used, base + i, "%s%s", names[i], i == selected ? "（当前）" : ""))
-            return false;
-    return true;
-}
-
-static const char *volume_label(char text[16], int pct)
-{
-    if (!pct) return "关闭";
-    snprintf(text, 16, "%d%%", pct);
-    return text;
-}
-
-static bool menu_appearance_presets(size_t *used, int selected, unsigned base)
-{
-    for (unsigned i = 0; i < HUD_APPEARANCE_PRESET_COUNT; ++i) {
-        const int pct = ADS_APPEARANCE_MIN_PCT + (int)i * ADS_APPEARANCE_STEP_PCT;
-        if (!menu_action(used, base + i, "%d%%%s", pct, pct == selected ? "（当前）" : ""))
-            return false;
-    }
-    return true;
-}
-
-static const char *make_menu(HudMenu page, bool refresh, const char *notice)
-{
-    const bool r99 = ads_is_r99();
-    const EvoState *s = r99 ? &r99_evo_rt.evo : &plugin.evo;
-    const AdsConfig *cfg = slot_config(r99);
-    char heading[128], volume[16];
-    const char *page_title = heading;
-    switch (page) {
-    case MENU_ROOT:       page_title = title; break;
-    case MENU_FLATLINE:   page_title = r99 ? r99_title : flatline_title; break;
-    case MENU_APPEARANCE: page_title = "外观"; break;
-    case MENU_RECOLOR:    page_title = "换色"; break;
-    case MENU_ADS_KEY:
-        snprintf(heading, sizeof(heading), "开镜热键：%s", ads_key_names[key_index(cfg->ads_vk, ads_keys)]);
-        break;
-    case MENU_OPTIC_KEY:
-        snprintf(heading, sizeof(heading), "切镜热键：%s", optic_key_names[key_index(cfg->optic_vk, optic_keys)]);
-        break;
-    case MENU_GUN_PRESET:
-        snprintf(heading, sizeof(heading), "枪声音效：%s", gun_presets[ads_config_gunfire_preset_get()]);
-        break;
-    case MENU_GUN_VOLUME:
-        snprintf(heading, sizeof(heading), "独立枪声音量：%d%%", ads_config_gunfire_vol_pct_get());
-        break;
-    case MENU_EVO_VOLUME:
-        snprintf(heading, sizeof(heading), "进化音效音量：%s", volume_label(volume, ads_config_evo_vol_pct_get()));
-        break;
-    case MENU_MISC:       page_title = "杂项"; break;
-    case MENU_METAL:      snprintf(heading, sizeof(heading), "金属度：%d%%", cfg->metal_pct); break;
-    case MENU_GLOSS:      snprintf(heading, sizeof(heading), "高光度：%d%%", cfg->gloss_pct); break;
-    case MENU_DARK_BRIGHT: snprintf(heading, sizeof(heading), "暗处亮度：%d%%", ads_config_dark_bright_pct_get()); break;
-    case MENU_VFX_BRIGHT:  snprintf(heading, sizeof(heading), "特效亮度：%d%%", ads_config_vfx_bright_pct_get()); break;
-    case MENU_OPTIC:      snprintf(heading, sizeof(heading), "瞄具 · 当前：%s", (r99 ? r99_optics_ui : optic_names)[cfg->optic]); break;
-    case MENU_EVO:
-        snprintf(heading, sizeof(heading), "进化 · 阶段 %u | 积分 %" PRIu64 " | Encore %" PRIu64,
-                 s->stage, s->score, s->encore_count);
-        if (s->stage >= EVO_MAX_STAGE && !ads_config_evo_max_stage_fx_get())
-            snprintf(heading, sizeof(heading), "进化 · 阶段 %u | 积分 %" PRIu64 " | 已满", s->stage, s->score);
-        break;
-    case MENU_AUDIO: page_title = "音效"; break;
-    case MENU_EVO_CUSTOM: page_title = "自定义进化"; break;
-    case MENU_EVO_TIER_PTS: case MENU_EVO_COMMON_PTS:
-    case MENU_EVO_SPECIAL_PTS: case MENU_EVO_BOSS_PTS:
-        snprintf(heading, sizeof(heading), "%s：%s", point_labels[page - MENU_EVO_TIER_PTS],
-                 point_label(volume, ads_config_evo_pts_get(page - MENU_EVO_TIER_PTS)));
-        break;
-    }
-
-    size_t used = 0;
-    if (!menu_append(&used, "\"%s%s%s\" {\n", page_title, notice ? " · " : "", notice ? notice : "") ||
-        (refresh && !menu_append(&used, "\t\"_refresh\" \"1\"\n")))
-        return NULL;
-
-    bool ok = false;
-    switch (page) {
-    case MENU_ROOT:
-        ok = (!mounted_view(false) || menu_action(&used, MENU_FLATLINE, "%s", flatline_title)) &&
-             (!mounted_view(true) || menu_action(&used, R99_MENU_FLAG | MENU_FLATLINE, "%s", r99_title));
-        break;
-    case MENU_FLATLINE:
-        ok = menu_action(&used, MENU_APPEARANCE, "外观") &&
-             menu_action(&used, MENU_OPTIC, "瞄具") &&
-             menu_action(&used, MENU_EVO, "进化") &&
-             menu_action(&used, MENU_AUDIO, "音效") &&
-             menu_action(&used, MENU_MISC, "杂项");
-        break;
-    case MENU_APPEARANCE:
-        ok = menu_action(&used, MENU_RECOLOR, "换色：%s", r99 ? r99_skins[r99_current_skin()] : skin_labels[cfg->skin_variant]) &&
-             menu_action(&used, MENU_METAL, "金属度：%d%%", cfg->metal_pct) &&
-             menu_action(&used, MENU_GLOSS, "高光度：%d%%", cfg->gloss_pct) &&
-             menu_action(&used, MENU_DARK_BRIGHT, "暗处亮度：%d%%", ads_config_dark_bright_pct_get()) &&
-             menu_action(&used, MENU_VFX_BRIGHT, "特效亮度：%d%%", ads_config_vfx_bright_pct_get()) &&
-             menu_action(&used, HUD_RANDOM_SKIN, "随机换色：%s", ads_chapter_options()->random_skin && (!r99 || r99_skin_count()>=2) ? "开" : "关");
-        break;
-    case MENU_RECOLOR: {
-        if (r99) {
-            ok = true;
-            for (int i=0; i<2 && ok; ++i)
-                ok = menu_action(&used, HUD_SKIN_CURRENT+i, "%s%s",r99_skins[i],r99_current_skin()==(unsigned)i?"（当前）":"");
-            break;
-        }
-        const PBRD3D9Stats renderer = pbr_d3d9_get_stats();
-        unsigned selected = renderer.pack_loaded && renderer.skin_count == 1 ? 0 : cfg->skin_variant;
-        ok = true;
-        for (unsigned i = 0; i < sizeof(skin_labels) / sizeof(*skin_labels) && ok; ++i)
-            ok = menu_action(&used, HUD_SKIN_CURRENT + i, "%s%s", skin_labels[i], i == selected ? "（当前）" : "");
-        break;
-    }
-    case MENU_METAL:
-        ok = menu_appearance_presets(&used, cfg->metal_pct, HUD_METAL_BASE);
-        break;
-    case MENU_GLOSS:
-        ok = menu_appearance_presets(&used, cfg->gloss_pct, HUD_GLOSS_BASE);
-        break;
-    case MENU_DARK_BRIGHT:
-        ok = menu_appearance_presets(&used, ads_config_dark_bright_pct_get(), HUD_DARK_BASE);
-        break;
-    case MENU_VFX_BRIGHT:
-        ok = menu_appearance_presets(&used, ads_config_vfx_bright_pct_get(), HUD_VFX_BASE);
-        break;
-    case MENU_OPTIC:
-        ok = (!r99 || (menu_action(&used,R99_OPTIC_SWITCH,"当前瞄具：%s",r99_optics_ui[cfg->optic]) &&
-                       menu_action(&used,R99_THREAT_MODE_SWITCH,"热成像高亮：%s",r99_threat_ui[ads_config_threat_mode_get()]))) &&
-             menu_action(&used, HUD_ADS_MODE, "开镜方式：%s", cfg->ads_toggle ? "切换" : "按住") &&
-             menu_action(&used, MENU_ADS_KEY, "开镜热键：%s", ads_key_names[key_index(cfg->ads_vk, ads_keys)]) &&
-             menu_action(&used, MENU_OPTIC_KEY, "切镜热键：%s", optic_key_names[key_index(cfg->optic_vk, optic_keys)]) &&
-             menu_action(&used, HUD_FOV, "FOV 变倍：%s", cfg->fov_zoom ? "开" : "关");
-        break;
-    case MENU_MISC:
-        ok = menu_action(&used, HUD_TACTICAL_RELOAD, "战术换弹：%s", cfg->tactical_reload ? "开" : "关") &&
-             menu_action(&used, HUD_LOW_AMMO_CUE, "低弹药提示：%s", ads_config_low_ammo_cue_get() ? "开" : "关") &&
-             menu_action(&used, HUD_SPRINT_ANIM, "跑步持枪：%s", ads_config_sprint_anim_get() ? "开" : "关") &&
-             menu_action(&used, HUD_CROUCH_ANIM, "下蹲持枪：%s", ads_config_crouch_anim_get() ? "开" : "关") &&
-             menu_action(&used, HUD_KILL_FEEDBACK, "特感击杀反馈：%s", ads_config_kill_feedback_get() ? "开" : "关");
-        break;
-    case MENU_AUDIO:
-        ok = (r99 || menu_action(&used, MENU_GUN_PRESET, "枪声音效：%s", gun_presets[ads_config_gunfire_preset_get()])) &&
-             menu_action(&used, MENU_GUN_VOLUME, "独立枪声音量：%d%%", ads_config_gunfire_vol_pct_get()) &&
-             menu_action(&used, MENU_EVO_VOLUME, "进化音效音量：%s", volume_label(volume, ads_config_evo_vol_pct_get()));
-        break;
-    case MENU_ADS_KEY:
-        ok = menu_choices(&used, ads_key_names, ADS_KEY_COUNT, key_index(cfg->ads_vk, ads_keys), HUD_ADS_KEY_BASE);
-        break;
-    case MENU_OPTIC_KEY:
-        ok = menu_choices(&used, optic_key_names, ADS_KEY_COUNT, key_index(cfg->optic_vk, optic_keys), HUD_OPTIC_KEY_BASE);
-        break;
-    case MENU_GUN_PRESET:
-        ok = menu_choices(&used, gun_presets, FL_PRESET_COUNT, ads_config_gunfire_preset_get(), HUD_GUN_PRESET_BASE);
-        break;
-    case MENU_GUN_VOLUME:
-    case MENU_EVO_VOLUME: {
-        const bool evo = page == MENU_EVO_VOLUME;
-        const int current = evo ? ads_config_evo_vol_pct_get() : ads_config_gunfire_vol_pct_get();
-        const unsigned base = evo ? HUD_EVO_VOLUME_BASE : HUD_GUN_VOLUME_BASE;
-        ok = true;
-        for (int i = 0; ok && i < 9; ++i) {
-            const int pct = evo ? evo_vol_options[i] : 60 + i * 10;
-            ok = menu_action(&used, base + i, "%s%s", volume_label(volume, pct), pct == current ? "（当前）" : "");
-        }
-        break;
-    }
-    case MENU_EVO:
-        ok = menu_action(&used, HUD_ADD_SCORE, "一键触发") &&
-             menu_action(&used, HUD_RESET_SCORE, "重置本局积分") &&
-             menu_action(&used, HUD_ONE_KILL_EVO, "杀一测试：%s", cfg->one_kill_evo ? "开" : "关") &&
-             menu_action(&used, HUD_MAX_STAGE_EVO, "满阶段进化：%s", ads_config_evo_max_stage_fx_get() ? "开" : "关") &&
-             menu_action(&used, MENU_EVO_CUSTOM, "自定义进化") &&
-             menu_action(&used, HUD_START_MAX, "默认满级：%s", ads_chapter_options()->start_max ? "开" : "关");
-        break;
-    case MENU_EVO_CUSTOM:
-        ok = true;
-        for (unsigned i = 0; ok && i < ADS_EVO_FIELDS; ++i)
-            ok = menu_action(&used, MENU_EVO_TIER_PTS + i, "%s：%s", point_labels[i],
-                             point_label(volume, ads_config_evo_pts_get(i)));
-        break;
-    case MENU_EVO_TIER_PTS: case MENU_EVO_COMMON_PTS:
-    case MENU_EVO_SPECIAL_PTS: case MENU_EVO_BOSS_PTS: {
-        const unsigned field = page - MENU_EVO_TIER_PTS;
-        const unsigned base = HUD_POINTS_BASE + field * HUD_POINT_SLOTS;
-        ok = true;
-        for (unsigned i = 0; ok && i < ADS_EVO_OPTIONS; ++i) {
-            const unsigned value = ads_evo_options[field][i];
-            ok = menu_action(&used, base + i, "%s%s",
-                             point_label(volume, value), value == ads_config_evo_pts_get(field) ? "（当前）" : "");
-        }
-        for (unsigned i = 0; ok && i < HUD_POINT_SLOTS - ADS_EVO_OPTIONS; ++i) {
-            const int delta = point_delta(field, i);
-            if (delta)
-                ok = menu_action(&used, base + ADS_EVO_OPTIONS + i, "%+d", delta);
-        }
-        break;
-    }
-    }
-
-    // Zero means no back row: entry pages and full nine-choice lists.
-    static const HudMenu back[MENU_PAGE_LAST + 1] = {
-        [MENU_APPEARANCE] = MENU_FLATLINE,
-        [MENU_RECOLOR] = MENU_APPEARANCE,
-        [MENU_OPTIC] = MENU_FLATLINE,
-        [MENU_ADS_KEY] = MENU_OPTIC,
-        [MENU_OPTIC_KEY] = MENU_OPTIC,
-        [MENU_EVO] = MENU_FLATLINE,
-        [MENU_EVO_CUSTOM] = MENU_EVO,
-        [MENU_EVO_TIER_PTS] = MENU_EVO_CUSTOM,
-        [MENU_EVO_COMMON_PTS] = MENU_EVO_CUSTOM,
-        [MENU_EVO_SPECIAL_PTS] = MENU_EVO_CUSTOM,
-        [MENU_EVO_BOSS_PTS] = MENU_EVO_CUSTOM,
-        [MENU_AUDIO] = MENU_FLATLINE,
-        [MENU_GUN_PRESET] = MENU_AUDIO,
-        [MENU_MISC] = MENU_FLATLINE
-    };
-    if (ok && back[page])
-        ok = menu_action(&used, back[page], "返回");
-    return ok && menu_append(&used, "}\n") ? hud_menu : NULL;
-}
-
-static const char *SDK_THISCALL request_menu(void *self, bool request_title)
-{
-    (void)self;
-    lock_plugin();
-    try_init_runtime(false);
-    if (!request_title) {
-        plugin.hud_block_until = GetTickCount64() + 250;
-        if (in_game())
-            update_level();
-    }
-    const char *menu = request_title ? title : make_menu(MENU_ROOT, false, NULL);
-    unlock_plugin();
-    return menu;
-}
+#include "plugin_actions.inl"
 
 static unsigned SDK_THISCALL version_number(void *self) { (void)self; return 2; }
 static const char *SDK_THISCALL plugin_name(void *self) { (void)self; return title; }

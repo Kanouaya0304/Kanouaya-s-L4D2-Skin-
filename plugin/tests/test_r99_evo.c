@@ -665,8 +665,35 @@ static void test_r99_ammo_display(void)
     puts("PASS R99 ammo: clip, capacity, tiers, five lights");
 }
 
+static void test_panel_retract(void)
+{
+    R99PanelState p;
+    float old[24][3][4],now[24][3][4],rest[24][3][4];
+    r99_panel_reset(&p,0);
+    r99_panel_eval_local(&p,rest);
+    for(unsigned k=1;k<=3;k++)for(int mid=0;mid<=1;mid++){
+        r99_panel_reset(&p,k-mid);
+        r99_panel_tick(&p,k,0);
+        r99_panel_tick(&p,k,.18f);
+        r99_panel_eval_local(&p,old);
+        r99_panel_tick(&p,0,.016f);
+        r99_panel_eval_local(&p,now);
+        assert(!memcmp(now,old,sizeof(old)));
+        r99_panel_tick(&p,0,.125f);
+        r99_panel_eval_local(&p,now);
+        assert(memcmp(now,old,sizeof(old)) && memcmp(now,rest,sizeof(rest)));
+        for(int i=0;i<24;i++)for(int j=0;j<3;j++)
+            assert(fabsf(now[i][j][3]-.5f*(old[i][j][3]+rest[i][j][3]))<1.e-5f);
+        r99_panel_tick(&p,0,.125f);
+        r99_panel_eval_local(&p,now);
+        assert(!memcmp(now,rest,sizeof(now)));
+    }
+    puts("PASS 24 panels retract from idle and mid-transition stages 1/2/3 to bind");
+}
+
 int main(int argc, char **argv)
 {
+    test_panel_retract();
     test_r99_ammo_display();
     test_r99_ammo_gpu();
     test_rt01();

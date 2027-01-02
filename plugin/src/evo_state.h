@@ -63,12 +63,11 @@ typedef struct {
     float emission_rgb[3];
     float vent_poses[EVO_VENT_COUNT];
     float vent_idle_time;
+    float retract_from[EVO_VENT_COUNT];
+    float retract_left;
     float vent_kill_elapsed;
     bool vent_kill_active;
     bool start_max; // Occupies existing padding; score always tracks real points.
-    unsigned vent_prev_stage;
-    float vent_blend_elapsed;
-    float vent_blend_offset[EVO_VENT_COUNT];
     float shell_rgb[3];
     float flow_strength;
     float flow_rgb[3];
@@ -132,6 +131,7 @@ EvoTrigger evo_record_kill_status(EvoState *state, EvoKill kill, EvoVictim victi
 EvoTrigger evo_record_kill_ex(EvoState *state, EvoKill kill, EvoVictim victim, EvoKillSource source,
                               uint64_t timestamp_ms, const EvoRules *rules, bool one_kill);
 void evo_reset_score(EvoState *state);
+void evo_retract_vents(EvoState *state, const float from[EVO_VENT_COUNT]);
 bool evo_on_level_name(EvoState *state, const char *name);
 EvoTrigger evo_add_points(EvoState *state, unsigned points, bool holding_ak47);
 EvoTrigger evo_record_kill(EvoState *state, EvoKill kill, EvoVictim victim, EvoKillSource source,

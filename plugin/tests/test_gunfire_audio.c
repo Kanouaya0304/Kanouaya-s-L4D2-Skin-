@@ -279,29 +279,29 @@ static void test_settings(void) {
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     CHECK(GetTempPathW(MAX_PATH,dir) && GetTempFileNameW(dir,L"fla",0,path));
     AdsConfig cfg;
-    ads_config_defaults(&cfg);
+    ads_config_defaults(WEAPON_FLATLINE, &cfg);
     for (int p=0;p<FL_PRESET_COUNT;++p) {
-        ads_config_indep_gunfire_set(false);
-        ads_config_gunfire_preset_set(p);
-        ads_config_gunfire_vol_pct_set(p ? 140 : 60);
-        CHECK(ads_config_save_ini(&cfg,path));
-        ads_config_defaults(&cfg);
-        CHECK(ads_config_indep_gunfire_get() && ads_config_gunfire_preset_get()==1 &&
-              ads_config_gunfire_vol_pct_get()==100);
-        CHECK(ads_config_load_ini(&cfg,path) && ads_config_indep_gunfire_get() &&
-              ads_config_gunfire_preset_get()==p && ads_config_gunfire_vol_pct_get()==(p ? 140 : 60));
+        ads_config_indep_gunfire_set(WEAPON_FLATLINE, false);
+        ads_config_gunfire_preset_set(WEAPON_FLATLINE, p);
+        ads_config_gunfire_vol_pct_set(WEAPON_FLATLINE, p ? 140 : 60);
+        CHECK(ads_config_save_ini(WEAPON_FLATLINE, &cfg,path));
+        ads_config_defaults(WEAPON_FLATLINE, &cfg);
+        CHECK(ads_config_indep_gunfire_get(WEAPON_FLATLINE) && ads_config_gunfire_preset_get(WEAPON_FLATLINE)==1 &&
+              ads_config_gunfire_vol_pct_get(WEAPON_FLATLINE)==100);
+        CHECK(ads_config_load_ini(WEAPON_FLATLINE, &cfg,path) && ads_config_indep_gunfire_get(WEAPON_FLATLINE) &&
+              ads_config_gunfire_preset_get(WEAPON_FLATLINE)==p && ads_config_gunfire_vol_pct_get(WEAPON_FLATLINE)==(p ? 140 : 60));
     }
     FILE *f=_wfopen(path,L"wb");
     CHECK(f && fputs("[flatline_evo]\ngunfire_preset=0\ngunfire_vol_pct=65\n",f)>=0 && !fclose(f));
-    CHECK(ads_config_load_ini(&cfg,path) && ads_config_indep_gunfire_get() &&
-          ads_config_gunfire_preset_get()==1 && ads_config_gunfire_vol_pct_get()==100);
+    CHECK(ads_config_load_ini(WEAPON_FLATLINE, &cfg,path) && ads_config_indep_gunfire_get(WEAPON_FLATLINE) &&
+          ads_config_gunfire_preset_get(WEAPON_FLATLINE)==1 && ads_config_gunfire_vol_pct_get(WEAPON_FLATLINE)==100);
     f=_wfopen(path,L"wb");
     CHECK(f && fputs("[flatline_evo]\ngunfire_sound=3\n",f)>=0 && !fclose(f));
-    ads_config_gunfire_preset_set(0);
-    CHECK(ads_config_load_ini(&cfg,path) && ads_config_gunfire_preset_get()==1);
+    ads_config_gunfire_preset_set(WEAPON_FLATLINE, 0);
+    CHECK(ads_config_load_ini(WEAPON_FLATLINE, &cfg,path) && ads_config_gunfire_preset_get(WEAPON_FLATLINE)==1);
     f=_wfopen(path,L"wb");
     CHECK(f && fputs("[flatline_evo]\ngunfire_sound=2\ngunfire_preset=0\n",f)>=0 && !fclose(f));
-    CHECK(ads_config_load_ini(&cfg,path) && ads_config_gunfire_preset_get()==2);
+    CHECK(ads_config_load_ini(WEAPON_FLATLINE, &cfg,path) && ads_config_gunfire_preset_get(WEAPON_FLATLINE)==2);
     CHECK(!fl_test_load(path) && DeleteFileW(path) && !fl_test_load(path));
     CHECK(!flatline_audio_is_ready() && !flatline_audio_trigger_shot(0));
     puts("PASS INI defaults, invalid keys, presets, missing/corrupt pack fallback");
@@ -330,7 +330,7 @@ static void SDK_THISCALL native_audio(void *self, void *filter, int ent, int cha
 // Model resolution is exercised separately by the DLL fixture. Inject only
 // the host ownership decision while exercising the real dispatch and mixer.
 static bool owned_audio = true;
-static bool test_owner(bool r99, const void *owner)
+static bool test_owner(WeaponId r99, const void *owner)
 {
     (void)r99; (void)owner;
     return owned_audio;
@@ -389,9 +389,9 @@ static void test_routing(void)
     audio_rt.last_drawn_ms=GetTickCount64();
     emit_test(2,samples[1]);
     emit_test(1,"weapons/rifle_ak47/gunfire/rifle_fire_1.wav.bak");
-    ads_config_indep_gunfire_set(false);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, false);
     emit_test(1,samples[0]);
-    ads_config_indep_gunfire_set(true);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, true);
     CHECK(forwarded==4);
     fl_test_reset(0);
     const int flags[]={1,2,4,32,0,0,0,0};
@@ -481,11 +481,11 @@ static void test_routing(void)
     CloseHandle(competitor);
     CloseHandle(contender_started);
     CHECK(forwarded==4 && fl_test_pop(&value) && value==0);
-    ads_config_low_ammo_cue_set(false);
+    ads_config_low_ammo_cue_set(WEAPON_FLATLINE, false);
     audio_rt.last_shot=0;
     emit_test(1,samples[0]);
     CHECK(fl_test_pop(&value) && value==-1);
-    ads_config_low_ammo_cue_set(true);
+    ads_config_low_ammo_cue_set(WEAPON_FLATLINE, true);
     for (int i=0;i<64;++i) CHECK(fl_test_push(i));
     audio_rt.last_shot=0;
     emit_test(1,samples[0]);
@@ -527,7 +527,7 @@ static void test_routing(void)
     audio_rt.started=false;
     fl_test_live(true);
     fl_test_reset(0);
-    ads_config_gunfire_vol_pct_set(140);
+    ads_config_gunfire_vol_pct_set(WEAPON_FLATLINE, 140);
     sync_audio(&g,true,false,true,false);
     CHECK(fabsf(fl_test_gain()-1.65f*1.4f)<1e-5f);
     plugin.shoulder=true;
@@ -556,13 +556,13 @@ static void test_routing(void)
     memcpy(cvar+CONVAR_FLOAT_OFFSET,&vol,sizeof(vol));
     sync_audio(&g,true,false,true,false);
     CHECK(fl_test_evo_gain()==2 && audio_rt.volume_ok && fabsf(fl_test_gain()-4.62f)<1e-5f);
-    ads_config_evo_vol_pct_set(130);
+    ads_config_evo_vol_pct_set(WEAPON_FLATLINE, 130);
     sync_audio(&g,true,false,true,false);
     CHECK(fabsf(fl_test_evo_gain()-2.6f)<1e-5f && fabsf(fl_test_gain()-4.62f)<1e-5f);
-    ads_config_gunfire_vol_pct_set(60);
+    ads_config_gunfire_vol_pct_set(WEAPON_FLATLINE, 60);
     sync_audio(&g,true,false,true,false);
     CHECK(fabsf(fl_test_evo_gain()-2.6f)<1e-5f && fabsf(fl_test_gain()-1.98f)<1e-5f);
-    ads_config_evo_vol_pct_set(100);
+    ads_config_evo_vol_pct_set(WEAPON_FLATLINE, 100);
     audio_rt.volume=NULL;
     sync_audio(&g,true,false,false,false);
     CHECK(!audio_rt.local_active_ak47 && fl_test_gain()==0 && fl_test_evo_gain()==0);
@@ -662,9 +662,9 @@ static void test_evo_routing(const FlAudioPack *pack) {
     float out[4096];
     fl_test_timeline();
     fl_mixer_init(&m,pack,FL_PRESET_REAL_LIVELY,231);
-    ads_config_indep_gunfire_set(false);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, false);
     play_evo_sound_at(SOUND_EVO_LVL3_03,.95f);
-    ads_config_indep_gunfire_set(true);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, true);
     fl_test_live(false);
     play_evo_sound_at(SOUND_EVO_LVL3_03,.95f);
     fl_test_live(true);
@@ -683,32 +683,32 @@ static void test_evo_routing(const FlAudioPack *pack) {
     sync_audio(&g,false,false,true,false);
     fl_test_mix(&m,out,2048,1);
     CHECK(m.evo_active==1 && !m.evo[0].fade_left);
-    ads_config_evo_vol_pct_set(60);
+    ads_config_evo_vol_pct_set(WEAPON_FLATLINE, 60);
     sync_audio(&g,false,false,true,false);
     CHECK(fl_test_evo_gain()==.6f && m.evo_active==1);
     wchar_t dir[MAX_PATH];
     plugin.configured=true;
-    CHECK(GetTempPathW(MAX_PATH,dir) && GetTempFileNameW(dir,L"evo",0,plugin.config_path));
+    CHECK(GetTempPathW(MAX_PATH,dir) && GetTempFileNameW(dir,L"evo",0,runtime.weapons[WEAPON_FLATLINE].path));
     plugin.sound=NULL; // Keep the offline consumer; do not hook the mock vtable.
-    CHECK(hud_action((void *)(uintptr_t)HUD_EVO_VOLUME_BASE) && !ads_config_evo_vol_pct_get());
-    CHECK(DeleteFileW(plugin.config_path));
-    plugin.config_path[0]=0;
+    CHECK(hud_action((void *)(uintptr_t)HUD_EVO_VOLUME_BASE) && !ads_config_evo_vol_pct_get(WEAPON_FLATLINE));
+    CHECK(DeleteFileW(runtime.weapons[WEAPON_FLATLINE].path));
+    runtime.weapons[WEAPON_FLATLINE].path[0]=0;
     plugin.sound=&table;
     fl_test_mix(&m,out,512,1);
     CHECK(m.evo_active==1 && m.evo[0].fade_left==1322);
     play_evo_sound_at(SOUND_EVO_LVL3_03,1);
-    ads_config_indep_gunfire_set(false);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, false);
     play_evo_sound_at(SOUND_EVO_LVL3_03,.95f);
     fl_test_mix(&m,out,2048,1);
     CHECK(!m.evo_active && ambient_count==3);
-    ads_config_evo_vol_pct_set(60);
+    ads_config_evo_vol_pct_set(WEAPON_FLATLINE, 60);
     expected_ambient=.57f;
     play_evo_sound_at(SOUND_EVO_LVL3_03,.95f);
-    ads_config_evo_vol_pct_set(130);
+    ads_config_evo_vol_pct_set(WEAPON_FLATLINE, 130);
     expected_ambient=1;
     play_evo_sound_at(SOUND_EVO_LVL3_03,.95f);
     CHECK(ambient_count==5);
-    ads_config_indep_gunfire_set(true);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, true);
     sync_audio(&g,false,false,true,false);
     play_evo_sound_at(SOUND_EVO_LVL3_03,1);
     fl_test_mix(&m,out,512,1);
@@ -806,8 +806,8 @@ static void test_inspect_routing(const FlAudioPack *pack) {
     plugin.sound=&obj;
     plugin.net.clip1=sizeof(int);
     audio_rt.sound_emit_original=(VtableEntry)native_audio;
-    ads_config_indep_gunfire_set(true);
-    ads_config_evo_vol_pct_set(0);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, true);
+    ads_config_evo_vol_pct_set(WEAPON_FLATLINE, 0);
     sync_audio(&g,true,false,true,false);
     CHECK(!fl_test_evo_gain() && fl_test_inspect_gain()==1 && audio_rt.local_viewmodel_entindex==51);
     flatline_audio_set_master_gain(0);
@@ -819,9 +819,9 @@ static void test_inspect_routing(const FlAudioPack *pack) {
     local_filter.recipient=2;
     emit_test(1,sample);
     local_filter.recipient=1;
-    ads_config_indep_gunfire_set(false);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, false);
     emit_test(1,sample);
-    ads_config_indep_gunfire_set(true);
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, true);
     fl_test_live(false);
     emit_test(1,sample);
     fl_test_live(true);
@@ -832,12 +832,12 @@ static void test_inspect_routing(const FlAudioPack *pack) {
     // Real HUD callback, then an inspect without an engine event on the first
     // frame back. The first-person DrawModelExecute is later than OverrideView.
     plugin.configured=true;
-    ads_config_defaults(&plugin.config);
-    wcscpy(plugin.config_path,L"inspect_fixture.ini");
+    ads_config_defaults(WEAPON_FLATLINE, &runtime.weapons[WEAPON_FLATLINE].config);
+    wcscpy(runtime.weapons[WEAPON_FLATLINE].path,L"inspect_fixture.ini");
     const unsigned selection[]={1,2,2,0,3};
     for (unsigned j=0;j<5;j++) {
         CHECK(hud_action((void *)(uintptr_t)(HUD_SKIN_CURRENT+selection[j])));
-        CHECK(plugin.config.skin_variant==(int)selection[j]);
+        CHECK(runtime.weapons[WEAPON_FLATLINE].config.skin_variant==(int)selection[j]);
         ULONGLONG t=GetTickCount64();
         CHECK(plugin.hud_block_until>=t);
         sync_audio(&g,true,false,true,true);
@@ -1189,22 +1189,22 @@ static void test_world(void)
     CHECK(!r99_rigid_root(state,resolved));
     puts("PASS R99 world color, no-shadow, depth, outline and rigid placement");
     Matrix3x4 root={{0,-1,0,100},{1,0,0,200},{0,0,1,300}};
-    ads_config_defaults(&plugin.config);
+    ads_config_defaults(WEAPON_FLATLINE, &runtime.weapons[WEAPON_FLATLINE].config);
     plugin.burst_active=false;
     void *old_materials=plugin.materials, *sample=NULL;
     plugin.materials=&plugin;
     plugin.map_transitioning=false;
     const unsigned pending=plugin.pending_count;
     for(int skin=0;skin<4;skin++) for(unsigned stage=0;stage<4;stage++) {
-        plugin.config.skin_variant=skin;
-        evo_reset_score(&plugin.evo);
-        plugin.evo.stage=stage;
-        evo_tick(&plugin.evo,.63f);
+        runtime.weapons[WEAPON_FLATLINE].config.skin_variant=skin;
+        evo_reset_score(&runtime.weapons[WEAPON_FLATLINE].evo);
+        runtime.weapons[WEAPON_FLATLINE].evo.stage=stage;
+        evo_tick(&runtime.weapons[WEAPON_FLATLINE].evo,.63f);
         VfxFrameSnapshot s={0};
         publish_world();
-        plugin.evo.stage=(stage+1)%4;
+        runtime.weapons[WEAPON_FLATLINE].evo.stage=(stage+1)%4;
         CHECK(world_state(&s,root,GetTickCount64(),&sample) && sample==plugin.materials);
-        plugin.evo.stage=stage;
+        runtime.weapons[WEAPON_FLATLINE].evo.stage=stage;
         CHECK(s.pbr.world && s.pbr.active && s.pbr.skin_variant==(unsigned)skin && s.sim.stage==stage);
         CHECK(s.pbr.bone_count==22 && !s.pbr.has_ammo && !s.sim.muzzle_active);
         CHECK(s.pbr.main_tint_scale==.5f*(1+stage) && !memcmp(root,s.pbr.bones[0],sizeof(root)));
@@ -1390,6 +1390,7 @@ static const void *SDK_THISCALL audio_studio(void *self,const void *model)
     strcpy((char*)bytes+12,"v_models/v_rifle_ak47.mdl");
     return bytes;
 }
+#include "test_platform.h"
 int main(int argc, char **argv) {
     static VtableEntry models[MODEL_GetStudiomodel+1]={
         [MODEL_GetModelIndex]=(VtableEntry)audio_model_index,
@@ -1398,6 +1399,7 @@ int main(int argc, char **argv) {
     };
     static VtableEntry *model_table=models;
     plugin.models=&model_table;
+    if (argc==2 && !strcmp(argv[1],"--platform")) { test_platform(); return 0; }
     if (argc==10 && !strcmp(argv[1],"--models")) {
         for (int i=0;i<8;++i) check_model_file(argv[i+2],(i&2)!=0,(i&1)!=0,i<4);
         puts("PASS packed models: 4 owned, 4 vanilla, same-path checksum mutations rejected");

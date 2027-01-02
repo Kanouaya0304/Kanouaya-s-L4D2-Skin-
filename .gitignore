@@ -41,6 +41,9 @@ plugin/src/r99_ammo_display_assets.h
 plugin/src/r99_muzzle_assets.h
 plugin/src/r99_panel_anim_data.h
 plugin/src/r99_shell_eject_assets.h
+plugin/src/fl_arc_mips.h
+plugin/src/fl_plume_mips.h
+plugin/src/flatline_soft_cso.h
 
 # Python & IDE
 __pycache__/

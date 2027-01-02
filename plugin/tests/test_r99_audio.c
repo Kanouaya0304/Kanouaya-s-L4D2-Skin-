@@ -117,7 +117,7 @@ int main(int argc, char **argv)
     float out[2 * 4096];
     // EmitSound before OverrideView: AK -> R99 must stop the old owner once.
     int old_weapon, weapon;
-    GameContext g = {.holding_r99=true,.local_index=1,.weapon_index=7,.active_weapon=&weapon,
+    GameContext g = {.weapon_id=WEAPON_R99,.local_index=1,.weapon_index=7,.active_weapon=&weapon,
                      .viewmodel_handle=11,.vm_seq=R99_SEQ_DEPLOY};
     audio_rt.weapon=&old_weapon;
     audio_rt.local_active_ak47=true;
@@ -126,7 +126,8 @@ int main(int argc, char **argv)
     assert(!route_r99_action(plugin.sound,false,&g,1,FL_DEPLOY,1));
     assert(!route_r99_action(plugin.sound,true,&g,9,FL_DEPLOY,1));
     assert(route_r99_action(plugin.sound,true,&g,11,FL_DEPLOY,.8f));
-    select_weapon(true);
+    select_weapon(WEAPON_R99);
+    assert(runtime.active == WEAPON_R99);
     sync_audio(&g,true,false,true,false);
     assert(route_r99_action(plugin.sound,true,&g,-1,FL_DEPLOY,.8f));
     fl_test_mix(&mixer,out,4096,0);

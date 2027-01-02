@@ -1,11 +1,14 @@
 param(
-    [string]$Zig = (Join-Path $PSScriptRoot '..\..\l4d2_apex_flatline_toptier\tools\zig-windows-x86_64-0.14.0\zig.exe'),
+    [string]$Zig,
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = '1.0.0'
+    [string]$Version = '1.2.0'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$priorReference = $env:FLATLINE_REFERENCE
+if (!$priorReference) { $env:FLATLINE_REFERENCE = 'F:\Gemini\l4d2_apex_flatline_toptier' }
+if (!$Zig) { $Zig = Join-Path $env:FLATLINE_REFERENCE 'tools\zig-windows-x86_64-0.14.0\zig.exe' }
 $Zig = (Resolve-Path -LiteralPath $Zig).Path
 $outputTree = "build/v$Version"
 $scratch = if ([version]$Version -ge [version]'0.17.3') {
@@ -75,26 +78,34 @@ try {
     $smokeSource = Write-VersionedSource 'tests/test_plugin_smoke.c' '(instance), "0.9.8"));'
     $runtimeCheck = Write-VersionedSource 'tests/test_plugin_runtime.py' 'Kanouaya Skin 0.9.8 launch'
     $flags = @('cc', '-target', 'x86-windows-gnu', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Isrc')
-    $core = @('src/evo_state.c', 'src/ads_state.c')
+    $platform = @('src/weapon_registry.c','src/plugin_log.c','src/plugin_menu.c','src/weapon_runtime.c','src/weapon_events.c','src/weapon_audio.c')
+    $core = @('src/evo_state.c', 'src/ads_state.c','src/plugin_config.c')
     $audio = @('src/flatline_gunfire_mixer.c', 'src/flatline_audio_wasapi.c')
     $vfx = @('src/vfx_sim.c', 'src/vfx_d3d9.c', 'src/r99_evo.c')
-    Invoke-Checked $Zig ($flags + @('-shared', $pluginSource) + $core + $vfx + $audio +
+    Invoke-Checked $Zig ($flags + @('-shared', $pluginSource) + $platform + $core + $vfx + $audio +
         @('-o', "$outputTree/Kanouaya_Skin.dll", '-luser32'))
     Invoke-Checked $Zig ($flags + @('-UNDEBUG', 'tests/test_evo_ads.c') + $core +
         @('-o', "$outputTree/test_evo_ads.exe"))
     Invoke-Checked $Zig ($flags + @('-UNDEBUG', '-Itests', $smokeSource, '-o', "$outputTree/test_plugin_smoke.exe"))
-    Invoke-Checked $Zig ($flags + @('-UNDEBUG', 'tests/test_vfx_d3d9.c', 'src/ads_state.c') + $vfx +
+    Invoke-Checked $Zig ($flags + @('-UNDEBUG', 'tests/test_vfx_d3d9.c', 'src/ads_state.c','src/plugin_config.c') + $vfx +
         @('-o', "$outputTree/test_vfx_d3d9.exe"))
 
-    Invoke-Checked $Zig ($flags + @('-UNDEBUG', '-DFL_AUDIO_TEST', 'tests/test_gunfire_audio.c') + $core + $vfx + $audio +
+    Invoke-Checked $Zig ($flags + @('-UNDEBUG', '-DFL_AUDIO_TEST', 'tests/test_gunfire_audio.c') + $platform + $core + $vfx + $audio +
         @('-o', "$outputTree/test_gunfire_audio.exe", '-luser32'))
     Invoke-Checked $Zig ($flags + @('-UNDEBUG', 'tests/test_audio_route.c', 'src/flatline_gunfire_mixer.c',
         '-o', "$outputTree/test_audio_route.exe", '-luser32'))
     $pack = "$outputTree/kanouaya_flatline_sfx.ksfx"
     Invoke-Checked py @('-3.10','-B','audio/build.py',$pack)
     Invoke-Checked py @('-3.10','-B','pbr/compile.py','--check')
+    Invoke-Checked py @('-3.10','-B','pbr/arc_mips.py','--check')
+    Invoke-Checked py @('-3.10','-B','pbr/plume_mips.py','--check')
+    Invoke-Checked $Zig ($flags + @('-UNDEBUG','-DTEST_EXTRA_PROFILE','-Itests','tests/test_extra_profile.c',
+        'src/weapon_registry.c','src/weapon_events.c','src/weapon_runtime.c','src/plugin_log.c') + $core +
+        @('-o', "$outputTree/test_extra_profile.exe", '-luser32'))
     $checks = @(
+        @{ Log = 'test_extra_profile.log'; Command = "./$outputTree/test_extra_profile.exe"; Arguments = @() }
         @{ Log = 'test_audio_route.log'; Command = "./$outputTree/test_audio_route.exe"; Arguments = @() }
+        @{ Log = 'test_platform.log'; Command = "./$outputTree/test_gunfire_audio.exe"; Arguments = @('--platform') }
         @{ Log = 'test_gunfire_audio.log'; Command = "./$outputTree/test_gunfire_audio.exe"; Arguments = @($pack) }
         @{ Log = 'verify_sdk.log'; Command = 'py'; Arguments = @('-3.10', '-B', 'verify_sdk.py', '--check', 'src/sdk_offsets.h') }
         @{ Log = 'verify_pe.log'; Command = 'py'; Arguments = @('-3.10', '-B', 'verify_pe.py', "$outputTree/Kanouaya_Skin.dll", '--version', $Version) }
@@ -119,14 +130,12 @@ try {
         } else { Invoke-Checked $check.Command $check.Arguments $destination }
     }
     Copy-Item -LiteralPath "$outputTree/left4dead2/neko/kanouaya_skin.log" -Destination (Join-Path $logRoot 'runtime_fixture.log')
-    $releaseDll = Join-Path (Split-Path $PSScriptRoot -Parent) 'release_v1\bin\neko\plugins\Kanouaya_Skin.dll'
-    New-Item -ItemType Directory -Path (Split-Path $releaseDll -Parent) -Force | Out-Null
-    Copy-Item -LiteralPath "$outputTree/Kanouaya_Skin.dll" -Destination $releaseDll -Force
     Write-Log 'PASS: unified plugin verification.'
 } finally {
     $env:ZIG_LOCAL_CACHE_DIR = $previousLocalCache
     $env:ZIG_GLOBAL_CACHE_DIR = $previousGlobalCache
     $env:TEMP = $previousTemp
     $env:TMP = $previousTmp
+    $env:FLATLINE_REFERENCE = $priorReference
     Pop-Location
 }

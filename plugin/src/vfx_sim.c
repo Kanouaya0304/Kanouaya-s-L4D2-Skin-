@@ -1,5 +1,6 @@
 #include "vfx_sim.h"
 #include "vfx_vent_shell_mesh.h"
+#include "fl_shell_edges.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -7,10 +8,8 @@
 
 #define TAU 6.28318530718f
 #define PI (0.5f * TAU)
-enum { ROPE_SEGMENTS = 12, PLUME_EMISSIONS = 14 };
-static const float idle_flash_duration = 0.22f;
-static const float surge_duration = 0.22f;
-static const float surge_starts[] = {0.0f, 0.34f, 0.68f};
+enum { ARC_POINTS = 8, ROPE_SEGMENTS = (ARC_POINTS - 1) * 2, PLUME_EMISSIONS = 25 };
+static const float surge_duration = 1.0f;
 
 typedef enum { ARC_LOOP_01, ARC_LOOP_02, ARC_KILL_01, ARC_LOOP_SM } ArcKind;
 
@@ -69,23 +68,12 @@ static VfxVertex vertex(Vec3 pos, float u, float v, float phase, float dissolve,
 
 // efct v38: Color Random endpoints override the system color. main and
 // rt02 reference the same unsuffixed first-person effects, including blue arcs.
+#include "flatline_art.h"
+
 const VfxPalette *vfx_palette(const VfxSimInput *in)
 {
-    static const VfxPalette rt03 = {
-        {174,125,255}, {158,107,255}, {171,107,255}, {174,125,255}, {213,125,255}, {152,125,255}
-    };
-    static const VfxPalette rt01 = {
-        {115,255,234}, {115,255,234}, {115,255,234}, {115,255,234}, {115,255,234}, {252,241,121}
-    };
-    static const VfxPalette warm[2] = {
-        {{255,184,115}, {255,164,57}, {255,132,57}, {255,132,57}, {255,132,57}, {151,202,255}},
-        {{255,184,115}, {255,182,96}, {255,132,57}, {255,132,57}, {255,132,57}, {151,202,255}}
-    };
-    switch (in->skin_variant) {
-    case 1: return &rt01;
-    case 2: case 3: return &warm[in->stage == 3];
-    default: return &rt03;
-    }
+    const FlatlineArt *art = flatline_art(in);
+    return in->stage == 3 ? art->max : art->normal;
 }
 
 static VfxVertex electric_color(const VfxSimInput *in, VfxVertex v)
@@ -137,105 +125,6 @@ static void billboard(const VfxSimInput *in, Port p, Vec3 center, float radius,
     quad(dst, count, capacity, vertices[0], vertices[1], vertices[2], vertices[3]);
 }
 
-static void port_quad(Port p, float x_local, float radius, const float uv[4],
-                      float dissolve, float energy, float alpha,
-                      VfxVertex *dst, unsigned *count, unsigned capacity)
-{
-    const Vec3 center = point(p, x_local, 0, 0);
-    const Vec3 right = scale(p.y, radius);
-    const Vec3 up = scale(p.z, radius);
-    const Vec3 bottom = add(center, scale(up, -1.0f));
-    const Vec3 top = add(center, up);
-    Vec3 corners[] = {add(bottom, scale(right, -1)), add(bottom, right),
-                      add(top, scale(right, -1)), add(top, right)};
-    VfxVertex vertices[] = {
-        vertex(corners[0], uv[0], uv[3], p.phase, dissolve, energy, 0, alpha),
-        vertex(corners[1], uv[2], uv[3], p.phase, dissolve, energy, 0, alpha),
-        vertex(corners[2], uv[0], uv[1], p.phase, dissolve, energy, 0, alpha),
-        vertex(corners[3], uv[2], uv[1], p.phase, dissolve, energy, 0, alpha)
-    };
-    quad(dst, count, capacity, vertices[0], vertices[1], vertices[2], vertices[3]);
-}
-
-static float hash01(unsigned index, unsigned layer, unsigned k, unsigned salt)
-{
-    uint32_t bits = 0x9e3779b9u + ((index * 2u + layer) * PLUME_EMISSIONS + k) * 7u + salt;
-    bits ^= bits >> 16;
-    bits *= 0x7feb352du;
-    bits ^= bits >> 15;
-    bits *= 0x846ca68bu;
-    bits ^= bits >> 16;
-    return (float)(bits >> 8) * (1.0f / 16777216.0f);
-}
-
-static void plumes(const VfxSimInput *in, VfxSimBatch *batch, Port p, unsigned index)
-{
-    const VfxPalette *palette = vfx_palette(in);
-    const float age = in->burst_age;
-    const float onset = 0.045f + (float)(index / 2u) * 0.020f + (float)(index & 1u) * 0.008f;
-    if (age <= onset || age >= onset + 0.85f)
-        return;
-    const float energy = in->burst_is_levelup ? 0.40f : 0.33f;
-    const float ads = clamp(in->ads_eased, 0.0f, 1.0f);
-    const float spacing = 0.036f;
-    const float fade_in_end = 0.18f;
-    const float fade_start = 0.378764f;
-    const bool front = index >= 4;
-    const bool right_side = (index & 1u) != 0;
-    const float minor_r = front ? 0.88f : 0.72f;
-    const float major_r = front ? 1.02f : 0.81f;
-    const float rim_y = right_side ? major_r : minor_r;
-    const float rim_z = right_side ? minor_r : major_r;
-    for (unsigned k = 0; k < PLUME_EMISSIONS; ++k) {
-        const float birth = onset + (float)k * spacing;
-        if (age <= birth)
-            break;
-        const float life = 0.24f + 0.08f * hash01(index, 0, k, 0);
-        if (age >= birth + life)
-            continue;
-        const float t = (age - birth) / life;
-        const float fi = clamp(t / fade_in_end, 0.0f, 1.0f);
-        const float smooth_in = fi * fi * (3.0f - 2.0f * fi);
-        const float fo = t <= fade_start ? 1.0f : clamp(1.0f - (t - fade_start) / (1.0f - fade_start), 0.0f, 1.0f);
-        const float smooth_out = fo * fo * (3.0f - 2.0f * fo);
-        const float alpha = smooth_in * smooth_out;
-        if (alpha <= 0.0f)
-            continue;
-        const float jitter = (hash01(index, 0, k, 1) - 0.5f) * 0.05f;
-        const float theta = fmodf(((float)k / 6.0f) + (float)index * 0.19f + jitter + 1.0f, 1.0f) * TAU;
-        const float ct = cosf(theta), st = sinf(theta);
-        const Vec3 radial = unit(add(scale(p.y, ct), scale(p.z, st)), p.y);
-        const Vec3 root = point(p, -0.30f, rim_y * ct, rim_z * st);
-        const Vec3 axis = unit(add(p.x, scale(radial, 0.18f)), p.x);
-        const float grow = clamp(t / fade_start, 0.0f, 1.0f);
-        const float ease = 1.0f - (1.0f - grow) * (1.0f - grow);
-        const float coast = clamp((t - fade_start) / (1.0f - fade_start), 0.0f, 1.0f);
-        const float trail_len = 0.24f + 2.64f * ease + 0.08f * coast;
-        const Vec3 tip = add(root, scale(axis, trail_len));
-        const float half_w = (front ? 0.64f : 0.56f) + (front ? 0.18f : 0.16f) * hash01(index, 0, k, 2);
-        const Vec3 tangent = unit(add(scale(p.y, -rim_y * st), scale(p.z, rim_z * ct)), p.z);
-        const float tip_scale = 1.00f + 0.52f * ease + 0.02f * coast;
-        const Vec3 side_root = scale(tangent, 1.00f * half_w);
-        const Vec3 side_tip = scale(tangent, tip_scale * half_w);
-        const float tile = (k & 1u) ? 0.5f : 0.0f;
-        const float u0 = tile + 0.001f, u1 = tile + 0.499f;
-        const float mix = hash01(index, 0, k, 5);
-        const float phase = hash01(index, 0, k, 6);
-        VfxVertex corners[] = {
-            vertex(add(root, scale(side_root, -1)), u0, 0, phase, ads, energy, 0, alpha),
-            vertex(add(root, side_root), u1, 0, phase, ads, energy, 0, alpha),
-            vertex(add(tip, scale(side_tip, -1)), u0, 1, phase, ads, energy, 0, alpha),
-            vertex(add(tip, side_tip), u1, 1, phase, ads, energy, 0, alpha)
-        };
-        for (unsigned j = 0; j < 4; ++j) {
-            for (unsigned c = 0; c < 3; ++c)
-                corners[j].col[c] = (palette->plume[c] + (palette->plume_end[c] - palette->plume[c]) * mix) / 255.0f;
-        }
-        quad(batch->plume, &batch->plume_count, MAX_PLUME_VERTS,
-             corners[0], corners[1], corners[2], corners[3]);
-    }
-}
-
 static float hash_u32(uint32_t seed)
 {
     seed ^= seed >> 16;
@@ -244,6 +133,76 @@ static float hash_u32(uint32_t seed)
     seed *= 0xc2b2ae35u;
     seed ^= seed >> 16;
     return (float)(seed >> 8) * (1.0f / 16777216.0f);
+}
+
+static bool plain_fx(const VfxSimInput *in)
+{
+    return flatline_art(in)->plain;
+}
+
+// OP160: shuffle the previous permutation, not three independent draws.
+// Replay from the event seed so skipped frames and expired particles cannot change the order.
+static void shuffle_plume(unsigned order[3], uint32_t seed)
+{
+    for (unsigned n=3; n>1; --n) {
+        unsigned j=(unsigned)(hash_u32(seed+(3u-n)*3u)*n);
+        if (j>=n) j=n-1;
+        unsigned tmp=order[n-1];
+        order[n-1]=order[j];
+        order[j]=tmp;
+    }
+}
+
+// EABA390ACD1109C0: looping [0,1], fixed [0], fixed [1].
+// Material mode 4: OP143 indexes (system time - birth) * rate.
+// All three 1P systems have rate zero; use the first frame of each sequence.
+static unsigned plume_tile(unsigned sequence)
+{
+    return sequence == 2u;
+}
+
+static void plumes(const VfxSimInput *in, VfxSimBatch *batch, Port p, unsigned index)
+{
+    const float age = in->burst_age;
+    if (age <= 0 || age >= .63f) return;
+    const VfxPalette *palette = vfx_palette(in);
+    const float ads = clamp(in->ads_eased, 0, 1);
+    const float energy = in->burst_is_levelup ? .40f : .33f;
+    const float offset = flatline_art(in)->plume_offset;
+    const uint32_t stream = (index+1u)*0x9e3779b9u ^ in->arc_event*0x85ebca6bu;
+    unsigned order[3]={0,1,2};
+    for (unsigned k=0; k<PLUME_EMISSIONS; ++k) {
+        const float elapsed = age - k*.020f;
+        if (elapsed <= 0) break;
+        const uint32_t seed = stream + 7u*k;
+        if (k%3u==0) shuffle_plume(order,seed+3u);
+        const float u = hash_u32(seed), u2 = u*u;
+        const float life = .12f + .03f*u2*u2*u;
+        if (elapsed >= life) continue;
+        const float alpha = fminf(1, (1-elapsed/life)/(1-.378764f));
+        const float theta = TAU*hash_u32(seed+1);
+        const float a = .6f*cosf(theta), b = .6f*sinf(theta);
+        const Vec3 root = (index & 1u) ? point(p,offset,b,-a) : point(p,offset,-a,-b);
+        // Current position anchors the strip. Its historical endpoint lies
+        // opposite the signed velocity (-2 X); only direction survives clamping.
+        const Vec3 tip = add(root,scale(p.x,5));
+        const Vec3 side = unit(cross(p.x,to_camera(in,root)),p.y);
+        // OP99 is the full strip width, not the displacement of each rail.
+        const float width = .5f+.5f*hash_u32(seed+2);
+        const Vec3 w = scale(side,.5f*width);
+        const float tile = .5f*(float)plume_tile(order[k%3u]);
+        const float mix = hash_u32(seed+4), phase = hash_u32(seed+5);
+        VfxVertex corners[4];
+        for (unsigned j=0; j<4; ++j) {
+            const Vec3 v = add(j<2 ? root : tip,scale(w,(j&1) ? 1 : -1));
+            corners[j] = vertex(v,tile+((j&1) ? .499f : .001f),j<2 ? 0 : 1,
+                                phase,ads,energy,0,alpha);
+            for (unsigned c=0;c<3;++c)
+                corners[j].col[c]=(palette->plume[c]+(palette->plume_end[c]-palette->plume[c])*mix)/255.f;
+        }
+        quad(batch->plume,&batch->plume_count,MAX_PLUME_VERTS,
+             corners[0],corners[1],corners[2],corners[3]);
+    }
 }
 
 typedef struct { float time, alpha; } AlphaKey;
@@ -264,7 +223,8 @@ static float sample_curve(float u, const AlphaKey *keys, unsigned count)
 static float rope_alpha_curve(float u)
 {
     static const AlphaKey keys[] = {
-        {0, 0}, {0.033f, 1}, {0.128f, 1}, {0.179f, 0.143f}, {0.384f, 0.056f}, {1, 0}
+        {0, 0}, {0.033281f, 1}, {0.128368f, 1}, {0.179081f, 0.142523f},
+        {0.383518f, 0.056075f}, {1, 0}
     };
     return sample_curve(u, keys, sizeof(keys) / sizeof(keys[0]));
 }
@@ -272,7 +232,8 @@ static float rope_alpha_curve(float u)
 static float fork_alpha_curve(float u)
 {
     static const AlphaKey keys[] = {
-        {0, 0}, {0.024f, 0.991f}, {0.144f, 0.533f}, {0.488f, 0.171f}, {1, 0}
+        {0, 0}, {0.023772f, 0.990654f}, {0.144216f, 0.532710f},
+        {0.488114f, 0.170561f}, {1, 0.002336f}
     };
     return sample_curve(u, keys, sizeof(keys) / sizeof(keys[0]));
 }
@@ -289,127 +250,145 @@ static void port_axes(Port p, unsigned index, Vec3 *up_axis, Vec3 *fwd_axis)
     *fwd_axis = swapped ? p.y : p.z;
 }
 
+// Centripetal Hermite segment. Width is constant across a generation,
+// so the fourth component of each control-point difference is zero.
+static Vec3 sub3(Vec3 a, Vec3 b) { return add(a, scale(b,-1)); }
+static float knot(Vec3 d) { return sqrtf(sqrtf(dot(d,d))) + .001f; }
+
 static void emit_apex_rope(const VfxSimInput *in, VfxSimBatch *batch, Port p,
-                           const Vec3 pts[ROPE_SEGMENTS + 1], uint32_t seed,
-                           float half_w, float energy, float alpha)
+                           const Vec3 pts[ARC_POINTS], uint32_t seed, float half_w,
+                           float energy, float alpha, float alpha2, float v_scale, float clock)
 {
-    if (batch->ribbon_count > MAX_RIBBON_VERTS - ROPE_SEGMENTS * 6)
-        return;
-    const float phase = hash_u32(seed + 19u);
-    const float mirror = hash_u32(seed + 20u) < 0.5f ? -1.0f : 1.0f;
-    VfxVertex edges[ROPE_SEGMENTS + 1][2];
-    for (unsigned i = 0; i <= ROPE_SEGMENTS; ++i) {
-        const Vec3 prev = pts[i > 0 ? i - 1 : i];
-        const Vec3 next = pts[i < ROPE_SEGMENTS ? i + 1 : i];
-        const Vec3 side = unit(cross(add(next, scale(prev, -1)), to_camera(in, pts[i])), p.y);
-        const float s = (float)i / ROPE_SEGMENTS;
-        const float taper = s < 0.20f ? 0.20f + 4.0f * s :
-                            s > 0.80f ? 0.20f + 4.0f * (1.0f - s) : 1.0f;
-        const Vec3 offset = scale(side, half_w * taper);
-        edges[i][0] = electric_color(in, vertex(add(pts[i], scale(offset, -1)), 0, s,
-                                            phase, mirror, energy, 0, alpha));
-        edges[i][1] = electric_color(in, vertex(add(pts[i], offset), 1, s,
-                                            phase, mirror, energy, 0, alpha));
+    if (batch->ribbon_count > MAX_RIBBON_VERTS - ROPE_SEGMENTS * 12) return;
+    VfxVertex rail[ROPE_SEGMENTS+1][3];
+    const float phase = hash_u32(seed+19u);
+    const float mirror = hash_u32(seed+20u)<.5f?-1.f:1.f;
+    const float start = clock*.2f + phase*(1000.f/512.f);
+    float v = start-floorf(start);
+    for (unsigned j=0; j+1<ARC_POINTS; ++j) {
+        Vec3 a=pts[j], b=pts[j+1];
+        Vec3 prev=sub3(a,pts[j?j-1:0]), d=sub3(b,a);
+        Vec3 next=sub3(pts[j+2<ARC_POINTS?j+2:j+1],b);
+        float h=knot(d), l=knot(prev), r=knot(next);
+        Vec3 m=add(d,scale(sub3(scale(prev,1/l),scale(add(prev,d),1/(l+h))),h));
+        Vec3 n=add(d,scale(sub3(scale(next,1/r),scale(add(next,d),1/(r+h))),h));
+        Vec3 q=sub3(scale(d,3),add(scale(m,2),n));
+        Vec3 c=sub3(add(m,n),scale(d,2));
+        float dv=sqrtf(dot(d,d))*v_scale;
+        for (unsigned k=0; k<(j+2==ARC_POINTS?3u:2u); ++k) {
+            unsigned i=2*j+k;
+            float t=.5f*k;
+            Vec3 pos=add(a,scale(add(m,scale(add(q,scale(c,t)),t)),t));
+            Vec3 tangent=add(m,scale(add(scale(q,2),scale(c,3*t)),t));
+            Vec3 accel=add(scale(q,2),scale(c,6*t));
+            Vec3 normal=cross(scale(to_camera(in,pos),-1),tangent);
+            Vec3 side=unit(normal,p.y);
+            float curvature=dot(accel,side);
+            float opacity=alpha*fminf(1.f,.25f*(i<7?i:ROPE_SEGMENTS-i));
+            for (int lane=-1; lane<=1; ++lane) {
+                float offset=lane*half_w;
+                // Keep the inner edge inside the projected radius of curvature.
+                // Crop U with the edge rather than stretching the texture.
+                if (offset*curvature>0.925f*dot(normal,normal))
+                    offset=.925f*dot(normal,normal)/curvature;
+                float u=.5f+.5f*offset/half_w;
+                rail[i][lane+1]=electric_color(in,vertex(add(pos,scale(side,offset)),
+                    u,v+t*dv,phase,alpha2,energy,0,opacity));
+                // Direct SDR keeps B15's separate sampling convention.
+                rail[i][lane+1].uv[2]=mirror;
+                rail[i][lane+1].uv[3]=(float)i/ROPE_SEGMENTS;
+            }
+        }
+        v+=dv;
     }
-    for (unsigned i = 0; i < ROPE_SEGMENTS; ++i)
-        quad(batch->ribbon, &batch->ribbon_count, MAX_RIBBON_VERTS,
-             edges[i][0], edges[i][1], edges[i + 1][0], edges[i + 1][1]);
+    for (unsigned i=0; i<ROPE_SEGMENTS; ++i)
+        for (unsigned k=0; k<2; ++k)
+            quad(batch->ribbon,&batch->ribbon_count,MAX_RIBBON_VERTS,
+                 rail[i][k],rail[i][k+1],rail[i+1][k],rail[i+1][k+1]);
 }
 
+// Ring axes from the local port frames. On the left, model Y maps to -Z
+// and model Z to Y. Keep the signed basis separate from the fork billboards.
 static void emit_arc(const VfxSimInput *in, VfxSimBatch *batch, Port p, unsigned index,
                      ArcKind kind, uint32_t seed, float age)
 {
     const bool kill = kind == ARC_KILL_01;
-    const float duration = kill ? surge_duration : idle_flash_duration;
-    const float tail = clamp((duration - age) / 0.04f, 0, 1);
-    const float alpha = rope_alpha_curve(age / (kill ? 0.95f : 1.10f)) *
-                        tail * tail * (3.0f - 2.0f * tail) * electric_dim(in);
-    if (alpha <= 0.0f)
-        return;
-
-    Vec3 up, fwd, pts[ROPE_SEGMENTS + 1];
-    port_axes(p, index, &up, &fwd);
-    const bool front = index >= 4;
-    const float dr = hash_u32(seed + 1u) - 0.5f;
-    float half_w, energy;
-    if (kind == ARC_LOOP_01) {
-        const float arc_span = 315.0f * (PI / 180.0f);
-        const float phi = TAU * hash_u32(seed + 5u);
-        for (unsigned i = 0; i <= ROPE_SEGMENTS; ++i) {
-            const float s = (float)i / ROPE_SEGMENTS, theta = phi + s * arc_span;
-            const float r_i = 0.94f + (hash_u32(seed + 30u + i * 3u) - 0.5f) * 0.24f;
-            const float x_i = -0.14f + (hash_u32(seed + 31u + i * 3u) - 0.5f) * 0.12f;
-            pts[i] = add(add(p.origin, scale(p.x, x_i)),
-                         add(scale(up, r_i * cosf(theta)), scale(fwd, r_i * sinf(theta))));
-        }
-        half_w = 0.20f + 0.06f * hash_u32(seed + 4u);
-        energy = 2.35f;
-    } else if (kind == ARC_LOOP_SM) {
-        const float arc_span = 315.0f * (PI / 180.0f);
-        const float phi = TAU * hash_u32(seed + 5u);
-        for (unsigned i = 0; i <= ROPE_SEGMENTS; ++i) {
-            const float s = (float)i / ROPE_SEGMENTS, theta = phi + s * arc_span;
-            const float r_i = 0.60f + (hash_u32(seed + 30u + i * 3u) - 0.5f) * 0.24f;
-            const float z_i = (hash_u32(seed + 31u + i * 3u) - 0.5f) * 0.24f;
-            pts[i] = add(add(p.origin, scale(p.x, -r_i * cosf(theta))),
-                         add(scale(up, r_i * sinf(theta)), scale(fwd, z_i)));
-        }
-        half_w = 0.20f + 0.06f * hash_u32(seed + 4u);
-        energy = 2.40f;
-    } else {
-        const float base_r = kill ? (front ? 1.25f : 1.10f) : (front ? 1.15f : 1.00f);
-        const float r = base_r + dr * 0.20f;
-        const float x_center = kill ? -0.18f : -0.42f;
-        const float tilt = (hash_u32(seed + 2u) - 0.5f) * ((kill ? 40.0f : 28.0f) * PI / 180.0f);
-        const Vec3 span_dir = add(scale(up, cosf(tilt)), scale(fwd, sinf(tilt)));
-        const Vec3 ortho = unit(cross(p.x, span_dir), fwd);
-        const float half_arc = ((kill ? 70.0f : 64.0f) +
-                                (kill ? 14.0f : 12.0f) * hash_u32(seed + 3u)) * (PI / 180.0f);
-        const float wobble_phase = TAU * hash_u32(seed + 5u);
-        for (unsigned i = 0; i <= ROPE_SEGMENTS; ++i) {
-            const float s = (float)i / ROPE_SEGMENTS, theta = (1.0f - 2.0f * s) * half_arc;
-            const float wobble = (kill ? 0.07f : 0.05f) * sinf(PI * s) * sinf(TAU * s + wobble_phase);
-            pts[i] = add(add(p.origin, scale(p.x, x_center + r * cosf(theta))),
-                         add(scale(span_dir, r * sinf(theta)), scale(ortho, wobble)));
-        }
-        half_w = (kill ? 0.30f : 0.24f) + 0.10f * hash_u32(seed + 4u);
-        energy = kill ? 2.85f : 2.45f;
+    if (age <= 0 || age >= 0.7f) return;
+    const float alpha = rope_alpha_curve(age / 0.7f) * electric_dim(in);
+    const float t = age / (kill ? 1.0f : 2.0f);
+    const float peak = 0.187005f;
+    const float pulse = t < peak ? t / peak : (1.0f - t) / (1.0f - peak);
+    const float width = (kill ? 1.0f : 0.5f)
+                      * (0.30f + (kill ? 0.70f : 1.20f) * pulse);
+    const float energy = kill ? 2.85f : kind == ARC_LOOP_01 ? 2.35f :
+                         kind == ARC_LOOP_SM ? 2.40f : 2.45f;
+    const bool left = index < 6 && !(index & 1u);
+    const Vec3 y = left ? scale(p.z, -1) : p.y, z = left ? p.y : p.z;
+    Vec3 a, b;
+    switch (kind) {
+    case ARC_LOOP_01: a = scale(z, -1); b = y; break;
+    case ARC_LOOP_02: a = z; b = scale(p.x, -1); break;
+    case ARC_LOOP_SM: a = scale(p.x, -0.5f); b = scale(y, 0.5f); break;
+    default: a = scale(p.x, -1); b = z; break;
     }
-    emit_apex_rope(in, batch, p, pts, seed, half_w, energy, alpha);
+    const Vec3 center = add(p.origin, scale(p.x, kind == ARC_LOOP_01 || kind == ARC_LOOP_02 ? -0.5f : 0));
+    Vec3 pts[ARC_POINTS];
+    for (unsigned i = 0; i < ARC_POINTS; ++i) {
+        const float theta = (i + 1) * (TAU / ARC_POINTS);
+        Vec3 v = add(center, add(scale(a, cosf(theta)), scale(b, sinf(theta))));
+        if (!kill) {
+            const uint32_t k = seed + 30u + i * 3u;
+            v = add(v, scale(p.x, 0.4f * (hash_u32(k) - 0.5f)));
+            v = add(v, scale(y, 0.4f * (hash_u32(k + 1) - 0.5f)));
+            v = add(v, scale(z, 0.4f * (hash_u32(k + 2) - 0.5f)));
+        }
+        pts[i] = v;
+    }
+    emit_apex_rope(in,batch,p,pts,seed,width,energy,alpha,
+                   rope_alpha_curve(age/.3f),kill?.2f:.3f,kill?in->burst_age:in->time_sec);
 }
 
+// Random access to a jittered clock. Each 64-interval block permutes all
+// strata once, so the sum is known without replaying elapsed game time.
+// The permutation changes each block; repeated views never advance a clock.
 static void idle_arc_schedule(const VfxSimInput *in, VfxSimBatch *batch, Port p,
-                              unsigned index, ArcKind kind, float min_period, float max_period,
-                              uint32_t salt)
+                              unsigned index, ArcKind kind)
 {
-    const float mean = 0.5f * (min_period + max_period);
-    const float jitter_span = 0.5f * (max_period - min_period);
-    const uint32_t stream = (index * 4u + (uint32_t)kind + 1u) * 0x9e3779b9u + salt;
-    const float time = in->time_sec + mean * hash_u32(stream);
-    const int slot = (int)floorf(time / mean);
-    for (int offset = 0; offset <= 1; ++offset) {
-        const int strike = slot - offset;
-        const uint32_t seed = stream + (uint32_t)strike * 0x1000193u;
-        // Adjacent offsets differ by at most jitter_span, keeping every gap in range.
-        const float birth = strike * mean + jitter_span * hash_u32(seed + 24u);
-        const float elapsed = time - birth;
-        if (elapsed > 0.0f && elapsed < idle_flash_duration)
-            emit_arc(in, batch, p, index, kind, seed, elapsed);
+    const uint32_t stream = (index * 4u + (uint32_t)kind + 1u) * 0x9e3779b9u;
+    const float a = kind == ARC_LOOP_01 ? 1.6f : kind == ARC_LOOP_02 ? 1.2f :
+                    flatline_art(in)->arc_offset;
+    const float b = kind == ARC_LOOP_01 ? 1.2f : 1.8f;
+    const double span = 32.0 * ((double)a + b);
+    const double time = in->time_sec + a * hash_u32(stream);
+    const int block = (int)floor(time / span);
+    double age = time - block * span;
+    const uint32_t key = stream + (uint32_t)block * 0x85ebca6bu;
+    const unsigned salt = (unsigned)(hash_u32(key + 1u) * 65536.0f);
+    unsigned i = 0;
+    for (; i < 63; ++i) {
+        unsigned bin = (i ^ salt) & 63u;
+        bin = ((bin ^ (bin >> 3)) * 29u + (salt >> 6)) & 63u;
+        bin ^= bin >> 2;
+        const double dt = a + ((double)b - a) * ((bin + 0.5) / 64.0);
+        if (age <= dt) break;
+        age -= dt;
     }
+    emit_arc(in, batch, p, index, kind, key + i * 0x1000193u, (float)age);
 }
 
-static bool kill_surge(float burst_age, unsigned index, float *age, uint32_t *seed)
+static void strike_arc(const VfxSimInput *in, VfxSimBatch *batch, Port p,
+                       unsigned index, uint32_t seed)
 {
-    const uint32_t stream = 0xb76445d9u + index * 0x9e3779b9u;
-    for (unsigned strike = 0; strike < sizeof(surge_starts) / sizeof(surge_starts[0]); ++strike) {
-        const float elapsed = burst_age - surge_starts[strike];
-        if (elapsed >= 0.0f && elapsed < surge_duration) {
-            *age = elapsed;
-            *seed = stream + (strike + 1u) * 0x1000193u;
-            return true;
-        }
+    float age = in->burst_age;
+    seed ^= in->arc_event * 0x85ebca6bu;
+    // Within the existing 1 s event window there can be at most three restarts.
+    for (unsigned i = 0; i < 3; ++i) {
+        const float dt = 0.30f + 0.20f * hash_u32(seed + 11u);
+        if (age <= dt) break;
+        age -= dt;
+        seed += 0x1000193u;
     }
-    return false;
+    emit_arc(in, batch, p, index, ARC_KILL_01, seed, age);
 }
 
 static void kill_forks(const VfxSimInput *in, VfxSimBatch *batch, Port p, unsigned index,
@@ -417,21 +396,28 @@ static void kill_forks(const VfxSimInput *in, VfxSimBatch *batch, Port p, unsign
 {
     Vec3 up, fwd;
     port_axes(p, index, &up, &fwd);
-    for (unsigned k = 0; k < 3; ++k) {
+    // Approximate OP24 noise deterministically. Re-evaluation never advances the clock.
+    float next = 0;
+    for (unsigned k = 0; k < 20 && next < surge_duration && next < age; ++k) {
         const uint32_t seed = surge_seed + 0x42c66047u + k * 0x9e3779b9u;
-        const float birth = k * 0.055f + 0.020f * hash_u32(seed + 1u);
-        const float life = fminf(0.14f + 0.04f * hash_u32(seed), surge_duration - birth);
+        const float birth = next;
+        next += 1.0f / (10.0f + 10.0f * hash_u32(seed + 1u));
+        const float life = 0.20f + 0.10f * hash_u32(seed);
         const float elapsed = age - birth;
         if (elapsed <= 0.0f || elapsed >= life)
             continue;
-        const unsigned frame = (unsigned)(hash_u32(seed + 2u) * 4.0f);
+        // 1901166BF280D1A7: sequence 0 loops all four tiles, but OP160 selects only 1..3.
+        static const unsigned fork_tiles[]={0,1,2};
+        const unsigned pick=(unsigned)(hash_u32(seed + 2u)*3.0f);
+        const unsigned frame=fork_tiles[pick<3 ? pick : 2];
         const float u = 0.5f * (frame % 2), v = 0.5f * (frame / 2);
         const float uv[4] = {u + 0.015f, v + 0.015f, u + 0.485f, v + 0.485f};
         const float angle = TAU * hash_u32(seed + 3u);
-        const float x = 0.14f + 0.10f * hash_u32(seed + 4u);
-        const float radius = (index >= 4 ? 1.12f : 1.00f) + 0.30f * hash_u32(seed + 5u);
+        const float distance = .10f * hash_u32(seed + 4u);
+        const float x = distance * (2*hash_u32(seed + 5u)-1);
+        const float radius = 1.0f;
         const float spin = TAU * hash_u32(seed + 6u);
-        const float radial = 0.04f + 0.10f * hash_u32(seed + 7u);
+        const float radial = sqrtf(fmaxf(0, distance*distance-x*x));
         const Vec3 center = add(add(p.origin, scale(p.x, x)),
                                 add(scale(up, radial * cosf(angle)), scale(fwd, radial * sinf(angle))));
         billboard(in, p, center, radius, spin, uv, 0, 2.45f,
@@ -500,8 +486,6 @@ void vfx_shell_layouts(VfxShellLayout layouts[2])
         uint16_t remap[VFX_SHELL_VERT_COUNT] = {0};
         const uint16_t *indices = mode ? vfx_shell_fast_indices : vfx_shell_slow_indices;
         for (unsigned i = 0; i < VFX_SHELL_INDEX_COUNT; i += 3) {
-            if (!mode && (vfx_shell_slow_verts[indices[i]].flags & VFX_NOZZLE_FRONT_HEX))
-                continue;
             for (unsigned j = 0; j < 3; ++j) {
                 const unsigned v = indices[i+j];
                 if (!remap[v]) {
@@ -514,6 +498,11 @@ void vfx_shell_layouts(VfxShellLayout layouts[2])
     }
 }
 
+float vfx_shell_base_energy(const VfxSimInput *in)
+{
+    return in->stage < 4 ? flatline_art(in)->energy[in->stage] : 0.f;
+}
+
 static void build_vent_shell(const VfxSimInput *in, VfxSimBatch *batch,
                              const VfxShellLayout layouts[2], unsigned *shell_mode)
 {
@@ -521,7 +510,9 @@ static void build_vent_shell(const VfxSimInput *in, VfxSimBatch *batch,
     if (!read_port(&in->base_pose, 0, &base))
         return;
     _Static_assert((int)VFX_SHELL_INDEX_COUNT == (int)MAX_SHELL_VERTS, "Shell triangle-list capacity");
-    const bool burst = in->burst_active && in->burst_age >= 0 && in->burst_age < 0.50f;
+    const float shell_age = in->burst_age - .10f;
+    const bool burst = in->burst_active && shell_age >= 0 && shell_age < .50f &&
+                       (!plain_fx(in) || in->stage == 3);
     const bool fast = in->stage >= 2 || burst;
     const VfxShellVert *mesh = fast ? vfx_shell_fast_verts : vfx_shell_slow_verts;
     const uint16_t *indices = fast ? vfx_shell_fast_indices : vfx_shell_slow_indices;
@@ -532,20 +523,20 @@ static void build_vent_shell(const VfxSimInput *in, VfxSimBatch *batch,
     } graphs[4] = {
         {0},
         {shell_stage1, sizeof(shell_stage1) / sizeof(*shell_stage1), 2.0f, 0.5f},
-        {shell_stage2, sizeof(shell_stage2) / sizeof(*shell_stage2), 2.50f, 0.4f},
-        {shell_stage3, sizeof(shell_stage3) / sizeof(*shell_stage3), 0.625f, 0.5f},
+        {shell_stage2, sizeof(shell_stage2) / sizeof(*shell_stage2), 2.0f, 0.4f},
+        {shell_stage3, sizeof(shell_stage3) / sizeof(*shell_stage3), 0.50f, 0.5f},
     };
-    // Mapped from the four body particle definitions' f5c values of 1.0, 1.7, 2.5, 3.0.
-    static const float stage_energy[] = {0.22f, 0.72f, 1.55f, 2.05f};
     const unsigned stage = in->stage;
     float flicker = 1.0f;
     if (stage) {
-        const float phase = fmodf(in->time_sec, graphs[stage].period) / graphs[stage].period;
-        const float minimum = graphs[stage].minimum;
+        const bool short_cycle = plain_fx(in) && stage == 2;
+        const float period = short_cycle ? .50f : graphs[stage].period;
+        const float phase = fmodf(fmaxf(0,in->time_sec-.10f),period) / period;
+        const float minimum = short_cycle ? .50f : graphs[stage].minimum;
         flicker = minimum + (1.0f - minimum) *
                   sample_curve(phase, graphs[stage].keys, graphs[stage].count);
     }
-    const float pulse = burst ? sample_curve(in->burst_age / 0.50f, shell_kill,
+    const float pulse = burst ? sample_curve(shell_age / 0.50f, shell_kill,
                                              sizeof(shell_kill) / sizeof(*shell_kill)) : 0;
     const VfxPalette *palette = vfx_palette(in);
     float tint[3];
@@ -553,20 +544,23 @@ static void build_vent_shell(const VfxSimInput *in, VfxSimBatch *batch,
         tint[c] = (palette->shell[c] + (palette->shell_kill[c] - palette->shell[c]) * pulse) / 255.0f;
     const float ads = clamp(in->ads_eased, 0, 1);
     const float alpha = flicker * (1.0f - 0.19f * ads);
-    const float energy = stage_energy[stage] + 1.25f * pulse;
+    const float energy = vfx_shell_base_energy(in) + flatline_art(in)->surge * pulse;
 
     VfxVertex expanded_source[VFX_SHELL_VERT_COUNT];
     const VfxShellLayout *layout = layouts ? &layouts[fast] : NULL;
     VfxVertex *transformed = layout ? batch->shell : expanded_source;
     const unsigned count = layout ? layout->vertices : VFX_SHELL_VERT_COUNT;
     for (unsigned i = 0; i < count; ++i) {
-        const VfxShellVert *v = &mesh[layout ? layout->source[i] : i];
+        const unsigned source = layout ? layout->source[i] : i;
+        const VfxShellVert *v = &mesh[source];
         const Vec3 world_p = add(base.origin, rotate(base, vec3(v->pos)));
         const Vec3 world_n = rotate(base, vec3(v->nrm));
-        const float nv = fabsf(dot(world_n, to_camera(in, world_p)));
-        const float graze = 0.22f + 0.78f * powf(clamp(nv, 0, 1), 0.70f);
-        transformed[i] = (VfxVertex){{world_p.x, world_p.y, world_p.z}, {v->uv[0], v->uv[1], 0, 0},
-                                     {graze, ads, energy, fast}, {tint[0], tint[1], tint[2], v->alpha * alpha}};
+        // Interpolate signed N.V for the HDR silhouette. Keep SDR facing unchanged.
+        const float signed_nv = dot(world_n, to_camera(in, world_p));
+        const float nv = fabsf(signed_nv);
+        const float facing = clamp(nv, 0, 1);
+        transformed[i] = (VfxVertex){{world_p.x, world_p.y, world_p.z}, {v->uv[0], v->uv[1], signed_nv, (float)shell_interior[fast][source]},
+                                     {facing, ads, energy, fast}, {tint[0], tint[1], tint[2], v->alpha * alpha}};
     }
     if (layout) {
         *shell_mode = fast;
@@ -574,8 +568,6 @@ static void build_vent_shell(const VfxSimInput *in, VfxSimBatch *batch,
         return;
     }
     for (unsigned i = 0; i < VFX_SHELL_INDEX_COUNT; i += 3) {
-        if (!fast && (mesh[indices[i]].flags & VFX_NOZZLE_FRONT_HEX))
-            continue;
         for (unsigned j = 0; j < 3; ++j)
             batch->shell[batch->shell_count++] = transformed[indices[i + j]];
     }
@@ -1042,46 +1034,48 @@ void vfx_sim_build_indexed(const VfxSimInput *input, VfxSimBatch *batch,
     const uint8_t *glow = vfx_palette(in)->glow;
     const unsigned stage = in->stage;
     const bool bursting = in->burst_active && in->burst_age >= 0.0f && in->burst_age < 1.35f;
-    static const float glow_alpha[] = {0.16f, 0.34f, 0.56f, 0.74f};
-    static const float large_radius[] = {0.72f, 0.78f, 0.86f, 0.94f};
-    static const float small_radius[] = {0.36f, 0.40f, 0.44f, 0.48f};
+    static const float glow_large[] = {40,20,20,20}, glow_small[] = {20,10,10,20};
     static const float glow_uv[] = {0, 0, 1, 1};
     const float dim = 1.0f - 0.65f * clamp(in->ads_eased, 0, 1);
     for (unsigned i = 0; i < VFX_ATTACHMENT_COUNT; ++i) {
         Port p;
         if (!read_port(&in->attachments[i], i, &p))
             continue;
-        if (bursting && i < 6)
-            plumes(in, batch, p, i);
         if (bursting && i < 6) {
-            float age;
-            uint32_t seed;
-            if (kill_surge(in->burst_age, i, &age, &seed)) {
-                emit_arc(in, batch, p, i, ARC_KILL_01, seed, age);
-                kill_forks(in, batch, p, i, age, seed);
-            }
+            plumes(in, batch, p, i);
+            const uint32_t seed = 0xb76445d9u + i * 0x9e3779b9u + 0x1000193u;
+            if (in->burst_age < surge_duration)
+                strike_arc(in, batch, p, i, seed);
+            if (in->burst_age < surge_duration + 0.30f)
+                kill_forks(in, batch, p, i, in->burst_age, seed);
         }
         if (i >= 4 && i < 6 && stage < 2)
             continue;
         const bool top = i >= 6;
-        const float wave = sinf(in->time_sec * 2.6f + p.phase * TAU);
-        const unsigned first = batch->glow_count;
-        const float radius = top ? small_radius[stage] : large_radius[stage];
-        port_quad(p, -0.20f, radius, glow_uv, in->ads_eased, top ? 0.65f : 1.0f,
-                  glow_alpha[stage] * dim * (0.94f + 0.06f * wave),
-                  batch->glow, &batch->glow_count, MAX_GLOW_VERTS);
-        for (unsigned j = first; j < batch->glow_count; ++j) {
-            for (unsigned c = 0; c < 3; ++c)
-                batch->glow[j].col[c] = glow[c] / 255.0f;
+        enum { LEFT_HEX_04 = 4, RIGHT_HEX_04 = 5, RIGHT_TOP_01 = 7 };
+        // At full evolution the forward caps already have an emissive shell.
+        // Only the camera-facing halo spills beyond them; keep the arc schedule.
+        const bool front_cap = i == LEFT_HEX_04 || i == RIGHT_HEX_04;
+        if (!(front_cap && stage == 3)) {
+            const unsigned first = batch->glow_count;
+            const float opacity = !top ? glow_large[stage] :
+                                  (stage == 3 && i == RIGHT_TOP_01 ? 10 : glow_small[stage]);
+            billboard(in,p,p.origin,2.0f,TAU*hash_u32(i+1u),glow_uv,in->ads_eased,1.0f,
+                      opacity * dim / 255.0f,false,batch->glow,&batch->glow_count,MAX_GLOW_VERTS);
+            for (unsigned j = first; j < batch->glow_count; ++j) {
+                for (unsigned c = 0; c < 3; ++c)
+                    batch->glow[j].col[c] = glow[c] / 255.0f;
+            }
         }
-        if (bursting && in->burst_age < 0.95f)
+        if (bursting && in->burst_age < surge_duration)
             continue;
         if (stage >= 1 && !top)
-            idle_arc_schedule(in, batch, p, i, ARC_LOOP_02, 1.2f, 1.8f, 1u);
+            idle_arc_schedule(in, batch, p, i, ARC_LOOP_02);
         if (stage == 3 && i < 4)
-            idle_arc_schedule(in, batch, p, i, ARC_LOOP_01, 1.2f, 1.6f, 2u);
-        if (stage == 3 && top)
-            idle_arc_schedule(in, batch, p, i, ARC_LOOP_SM, 0.5f, 1.8f, 3u);
+            idle_arc_schedule(in, batch, p, i, ARC_LOOP_01);
+        // FX_R_TOP_01 stays on SM_glow_2 (no loop_sm child) in all four skins.
+        if (stage == 3 && top && i != RIGHT_TOP_01)
+            idle_arc_schedule(in, batch, p, i, ARC_LOOP_SM);
     }
     build_vent_shell(in, batch, layouts, shell_mode);
     build_drift(in, batch);

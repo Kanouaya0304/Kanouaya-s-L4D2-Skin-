@@ -59,6 +59,7 @@ typedef struct {
     bool burst_active;
     float burst_age;
     bool burst_is_levelup;
+    uint32_t arc_event; /* Stable across render passes; main ribbon and plume. */
     float cam_origin[3], cam_forward[3];
     VfxAttachPose attachments[VFX_ATTACHMENT_COUNT];
     VfxAttachPose base_pose;  /* def_c_base world transform */
@@ -93,10 +94,11 @@ typedef struct {
     uint8_t glow[3], shell[3], shell_kill[3], plume[3], plume_end[3], electric[3];
 } VfxPalette;
 
+float vfx_shell_base_energy(const VfxSimInput *in);
 const VfxPalette *vfx_palette(const VfxSimInput *in);
 void vfx_drift_reset(VfxDriftPool *pool);
 void vfx_drift_tick(VfxDriftPool *pool, VfxSimInput *sim, float dt);
-// CPU remap and immutable triangle order for slow (masked) and fast shells.
+// CPU remap and immutable triangle order for slow and fast shells.
 typedef struct {
     uint16_t source[MAX_SHELL_VERTS], indices[MAX_SHELL_VERTS];
     unsigned vertices, count;

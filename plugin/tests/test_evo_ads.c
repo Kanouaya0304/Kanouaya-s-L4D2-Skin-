@@ -160,12 +160,9 @@ static void test_vent_curves(void)
             evo_tick(&s, dt);
             evo_tick(&control, dt);
             assert(!s.vent_kill_active && s.vent_kill_elapsed == 0.0f);
-            const double t = previous == stage ? 1.0 : fmin(dt / 0.25, 1.0);
-            const double weight = t * t * (3.0 - 2.0 * t);
             for (unsigned vent = 0; vent < EVO_VENT_COUNT; ++vent) {
                 const double idle = frame_sample(vent_idle_table[stage], half, vent);
-                const double old_idle = frame_sample(vent_idle_table[previous], half, vent);
-                near(s.vent_poses[vent], (1.0 - weight) * old_idle + weight * idle, 1e-6);
+                near(s.vent_poses[vent], idle, 1e-6);
                 assert(s.vent_poses[vent] == control.vent_poses[vent]);
             }
         }
@@ -173,13 +170,13 @@ static void test_vent_curves(void)
     EvoState s = steady_stage(0);
     evo_add_points(&s, 20, false);
     evo_tick(&s, 0.05f);
-    const EvoState before = s;
-    evo_add_points(&s, 20, false);
-    evo_add_points(&s, 20, false);
-    evo_tick(&s, 0.0f);
-    for (unsigned vent = 0; vent < EVO_VENT_COUNT; ++vent)
-        near(s.vent_poses[vent], before.vent_poses[vent], 1e-6);
-    puts("PASS four stages, 14 idle vents, 0.25s blending, and no LEVELUP/ENCORE kick on 21 keys and half-frames");
+    for (unsigned stage = 2; stage <= 3; ++stage) {
+        evo_add_points(&s, 2 * EVO_POINTS_PER_TIER, false);
+        assert(s.stage == stage);
+        for (unsigned vent = 0; vent < EVO_VENT_COUNT; ++vent)
+            near(s.vent_poses[vent], frame_sample(vent_idle_table[stage], 3, vent), 1e-6);
+    }
+    puts("PASS four stages, 14 idle vents, instant stage switch, and no LEVELUP/ENCORE kick on 21 keys and half-frames");
 }
 
 static void test_evo_curves(void)
@@ -402,7 +399,7 @@ static void test_ads_transitions(void)
 {
     AdsConfig cfg;
     AdsState s;
-    ads_config_defaults(&cfg);
+    ads_config_defaults(WEAPON_FLATLINE, &cfg);
     assert(cfg.ads_vk == 0x06 && cfg.optic_vk == 0x05 && !cfg.ads_toggle && cfg.fov_zoom);
     for (unsigned k = 0; k < ADS_KEY_COUNT; ++k)
         assert(ads_keys[k] != 0x02 && optic_keys[k] != 0x02);
@@ -709,7 +706,7 @@ static void test_ads_recoil(void)
 {
     AdsConfig cfg;
     AdsState s;
-    ads_config_defaults(&cfg);
+    ads_config_defaults(WEAPON_FLATLINE, &cfg);
     ads_reset(&s, &cfg);
     AdsInput in = {.dt = 0.08f, .ads_key_down = true, .holding_ak47 = true, .vm_seq = ADS_VM_IDLE};
     ads_tick(&s, &cfg, in);
@@ -795,7 +792,7 @@ static void test_jolt_springs(void)
 {
     AdsConfig cfg;
     AdsState s;
-    ads_config_defaults(&cfg);
+    ads_config_defaults(WEAPON_FLATLINE, &cfg);
     ads_reset(&s, &cfg);
     AdsInput in = {.dt = 0.01f, .holding_ak47 = true, .vm_seq = ADS_VM_FIRE};
     ads_trigger_recoil(&s);
@@ -884,7 +881,7 @@ static void test_hipfire_pose_and_fire_variants(void)
 {
     AdsConfig cfg;
     AdsState s;
-    ads_config_defaults(&cfg);
+    ads_config_defaults(WEAPON_FLATLINE, &cfg);
     ads_reset(&s, &cfg);
     const float pos[] = {10.0f, 20.0f, 30.0f};
     const float punch[] = {-2.0f, 1.5f, -1.25f};
@@ -974,7 +971,7 @@ static const AdsInput aim_input = {.dt = 0.01f, .ads_key_down = true, .holding_a
 static AimFixture aim_fixture(void)
 {
     AimFixture f = {0};
-    ads_config_defaults(&f.config);
+    ads_config_defaults(WEAPON_FLATLINE, &f.config);
     ads_reset(&f.state, &f.config);
     for (unsigned i = 0; i < 20; ++i)
         ads_tick(&f.state, &f.config, aim_input);
@@ -1300,105 +1297,105 @@ static void test_ini(void)
     AdsConfig cfg = {.optic = 2, .ads_vk = 'V', .optic_vk = 'N', .ads_toggle = true,
                      .skin_variant = 2, .metal_pct = 120, .gloss_pct = 80, .one_kill_evo = true};
     AdsConfig loaded;
-    ads_config_evo_vol_pct_set(0);
-    ads_config_defaults(&loaded);
-    assert(ads_config_evo_vol_pct_get() == 100);
-    assert(ads_config_dark_bright_pct_get() == 100 && ads_config_vfx_bright_pct_get() == 100);
+    ads_config_evo_vol_pct_set(WEAPON_FLATLINE, 0);
+    ads_config_defaults(WEAPON_FLATLINE, &loaded);
+    assert(ads_config_evo_vol_pct_get(WEAPON_FLATLINE) == 100);
+    assert(ads_config_dark_bright_pct_get(WEAPON_FLATLINE) == 100 && ads_config_vfx_bright_pct_get(WEAPON_FLATLINE) == 100);
     for (unsigned i = 0; i < ADS_EVO_OPTIONS; ++i) {
         for (unsigned f = 0; f < ADS_EVO_FIELDS; ++f)
-            ads_config_evo_pts_set(f, ads_evo_options[f][i]);
-        ads_config_evo_max_stage_fx_set(i % 2);
-        assert(ads_config_save_ini(&cfg, path));
-        ads_config_defaults(&loaded);
-        assert(ads_config_load_ini(&loaded, path));
+            ads_config_evo_pts_set(WEAPON_FLATLINE, f, ads_evo_options[f][i]);
+        ads_config_evo_max_stage_fx_set(WEAPON_FLATLINE, i % 2);
+        assert(ads_config_save_ini(WEAPON_FLATLINE, &cfg, path));
+        ads_config_defaults(WEAPON_FLATLINE, &loaded);
+        assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path));
         for (unsigned f = 0; f < ADS_EVO_FIELDS; ++f)
-            assert(ads_config_evo_pts_get(f) == ads_evo_options[f][i]);
-        assert(ads_config_evo_max_stage_fx_get() == (i % 2));
+            assert(ads_config_evo_pts_get(WEAPON_FLATLINE, f) == ads_evo_options[f][i]);
+        assert(ads_config_evo_max_stage_fx_get(WEAPON_FLATLINE) == (i % 2));
     }
     FILE *legacy = _wfopen(path, L"wb");
     assert(legacy && fputs("indep_gunfire=0\nevo_tier_pts=25\nevo_common_pts=-1\nevo_special_pts=4\n"
                            "evo_boss_pts=1\nevo_max_stage_fx=2\n", legacy) >= 0 && !fclose(legacy));
-    ads_config_indep_gunfire_set(false);
-    assert(ads_config_load_ini(&loaded, path) && ads_config_indep_gunfire_get());
+    ads_config_indep_gunfire_set(WEAPON_FLATLINE, false);
+    assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path) && ads_config_indep_gunfire_get(WEAPON_FLATLINE));
     // Values 25, 4 and 1 used to be rejected because they were not presets.
-    assert(ads_config_evo_pts_get(ADS_EVO_TIER) == 25 && ads_config_evo_pts_get(ADS_EVO_COMMON) == 1 &&
-           ads_config_evo_pts_get(ADS_EVO_SPECIAL) == 4 && ads_config_evo_pts_get(ADS_EVO_BOSS) == 1 &&
-           ads_config_evo_max_stage_fx_get());
+    assert(ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_TIER) == 25 && ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_COMMON) == 1 &&
+           ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_SPECIAL) == 4 && ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_BOSS) == 1 &&
+           ads_config_evo_max_stage_fx_get(WEAPON_FLATLINE));
     const unsigned point_cases[][4] = {{5,1,1,0}, {50,5,20,20}, {35,7,37,83}, {100,10,50,100}};
     for (unsigned row = 0; row < sizeof(point_cases)/sizeof(point_cases[0]); ++row) {
         for (unsigned f = 0; f < ADS_EVO_FIELDS; ++f)
-            ads_config_evo_pts_set(f, point_cases[row][f]);
-        assert(ads_config_save_ini(&cfg, path));
-        ads_config_defaults(&loaded);
-        assert(ads_config_load_ini(&loaded, path));
+            ads_config_evo_pts_set(WEAPON_FLATLINE, f, point_cases[row][f]);
+        assert(ads_config_save_ini(WEAPON_FLATLINE, &cfg, path));
+        ads_config_defaults(WEAPON_FLATLINE, &loaded);
+        assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path));
         for (unsigned f = 0; f < ADS_EVO_FIELDS; ++f)
-            assert(ads_config_evo_pts_get(f) == point_cases[row][f]);
+            assert(ads_config_evo_pts_get(WEAPON_FLATLINE, f) == point_cases[row][f]);
     }
     legacy = _wfopen(path, L"wb");
     assert(legacy && fputs("evo_tier_pts=105\nevo_common_pts=11\nevo_special_pts=51\nevo_boss_pts=101\n", legacy) >= 0 && !fclose(legacy));
-    assert(ads_config_load_ini(&loaded, path));
-    assert(ads_config_evo_pts_get(ADS_EVO_TIER) == 20 && ads_config_evo_pts_get(ADS_EVO_COMMON) == 1 &&
-           ads_config_evo_pts_get(ADS_EVO_SPECIAL) == 5 && ads_config_evo_pts_get(ADS_EVO_BOSS) == 20);
-    ads_config_evo_pts_set(ADS_EVO_TIER, 0);
-    assert(ads_config_evo_pts_get(ADS_EVO_TIER) == 20);
-    ads_config_evo_pts_set(ADS_EVO_TIER, 23);
-    assert(ads_config_evo_pts_get(ADS_EVO_TIER) == 20);
+    assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path));
+    assert(ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_TIER) == 20 && ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_COMMON) == 1 &&
+           ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_SPECIAL) == 5 && ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_BOSS) == 20);
+    ads_config_evo_pts_set(WEAPON_FLATLINE, ADS_EVO_TIER, 0);
+    assert(ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_TIER) == 20);
+    ads_config_evo_pts_set(WEAPON_FLATLINE, ADS_EVO_TIER, 23);
+    assert(ads_config_evo_pts_get(WEAPON_FLATLINE, ADS_EVO_TIER) == 20);
     puts("PASS custom points: non-presets, limits, direct mode and INI rejection");
     for (int value = 60; value <= 140; value += 10) {
-        ads_config_dark_bright_pct_set(value);
-        ads_config_vfx_bright_pct_set(200 - value);
-        assert(ads_config_save_ini(&cfg, path));
-        ads_config_defaults(&loaded);
-        assert(ads_config_load_ini(&loaded, path));
-        assert(ads_config_dark_bright_pct_get() == value && ads_config_vfx_bright_pct_get() == 200 - value);
+        ads_config_dark_bright_pct_set(WEAPON_FLATLINE, value);
+        ads_config_vfx_bright_pct_set(WEAPON_FLATLINE, 200 - value);
+        assert(ads_config_save_ini(WEAPON_FLATLINE, &cfg, path));
+        ads_config_defaults(WEAPON_FLATLINE, &loaded);
+        assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path));
+        assert(ads_config_dark_bright_pct_get(WEAPON_FLATLINE) == value && ads_config_vfx_bright_pct_get(WEAPON_FLATLINE) == 200 - value);
     }
-    ads_config_dark_bright_pct_set(-5);
-    ads_config_vfx_bright_pct_set(300);
-    assert(ads_config_dark_bright_pct_get() == 60 && ads_config_vfx_bright_pct_get() == 140);
-    ads_config_defaults(&loaded);
+    ads_config_dark_bright_pct_set(WEAPON_FLATLINE, -5);
+    ads_config_vfx_bright_pct_set(WEAPON_FLATLINE, 300);
+    assert(ads_config_dark_bright_pct_get(WEAPON_FLATLINE) == 60 && ads_config_vfx_bright_pct_get(WEAPON_FLATLINE) == 140);
+    ads_config_defaults(WEAPON_FLATLINE, &loaded);
     const int volumes[] = {0, 60, 70, 80, 90, 100, 110, 120, 130, -10, 50, 65, 140};
     for (unsigned i = 0; i < sizeof(volumes) / sizeof(volumes[0]); ++i) {
         const int expected = i < 9 ? volumes[i] : 100;
-        ads_config_evo_vol_pct_set(70);
-        ads_config_evo_vol_pct_set(volumes[i]);
-        assert(ads_config_evo_vol_pct_get() == expected);
-        assert(ads_config_save_ini(&cfg, path));
-        ads_config_evo_vol_pct_set(expected ? 0 : 100);
-        assert(ads_config_load_ini(&loaded, path) && ads_config_evo_vol_pct_get() == expected);
+        ads_config_evo_vol_pct_set(WEAPON_FLATLINE, 70);
+        ads_config_evo_vol_pct_set(WEAPON_FLATLINE, volumes[i]);
+        assert(ads_config_evo_vol_pct_get(WEAPON_FLATLINE) == expected);
+        assert(ads_config_save_ini(WEAPON_FLATLINE, &cfg, path));
+        ads_config_evo_vol_pct_set(WEAPON_FLATLINE, expected ? 0 : 100);
+        assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path) && ads_config_evo_vol_pct_get(WEAPON_FLATLINE) == expected);
         FILE *raw = _wfopen(path, L"wb");
         assert(raw && fprintf(raw, "[flatline_evo]\nevo_vol_pct=%d\n", volumes[i]) > 0 && !fclose(raw));
-        assert(ads_config_load_ini(&loaded, path) && ads_config_evo_vol_pct_get() == expected);
+        assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path) && ads_config_evo_vol_pct_get(WEAPON_FLATLINE) == expected);
     }
-    ads_config_low_ammo_cue_set(false);
-    ads_config_defaults(&loaded);
-    assert(ads_config_low_ammo_cue_get());
-    ads_config_low_ammo_cue_set(false);
+    ads_config_low_ammo_cue_set(WEAPON_FLATLINE, false);
+    ads_config_defaults(WEAPON_FLATLINE, &loaded);
+    assert(ads_config_low_ammo_cue_get(WEAPON_FLATLINE));
+    ads_config_low_ammo_cue_set(WEAPON_FLATLINE, false);
     assert(!loaded.one_kill_evo && loaded.tactical_reload);
     assert(loaded.skin_variant == 0 && loaded.metal_pct == 100 && loaded.gloss_pct == 100);
-    assert(ads_config_save_ini(&cfg, path));
-    ads_config_low_ammo_cue_reset_default();
-    assert(ads_config_low_ammo_cue_get());
-    assert(ads_config_load_ini(&loaded, path));
-    assert(!ads_config_low_ammo_cue_get());
+    assert(ads_config_save_ini(WEAPON_FLATLINE, &cfg, path));
+    ads_config_low_ammo_cue_reset_default(WEAPON_FLATLINE);
+    assert(ads_config_low_ammo_cue_get(WEAPON_FLATLINE));
+    assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path));
+    assert(!ads_config_low_ammo_cue_get(WEAPON_FLATLINE));
     assert(loaded.optic == 2 && loaded.ads_vk == 'V' && loaded.optic_vk == 'N' &&
            loaded.ads_toggle && !loaded.fov_zoom && loaded.one_kill_evo && !loaded.tactical_reload);
     assert(loaded.skin_variant == 2 && loaded.metal_pct == 120 && loaded.gloss_pct == 80);
     cfg.one_kill_evo = false;
-    ads_config_low_ammo_cue_set(true);
+    ads_config_low_ammo_cue_set(WEAPON_FLATLINE, true);
     cfg.tactical_reload = true;
-    assert(ads_config_save_ini(&cfg, path));
-    assert(ads_config_load_ini(&loaded, path) && !loaded.one_kill_evo && loaded.tactical_reload);
+    assert(ads_config_save_ini(WEAPON_FLATLINE, &cfg, path));
+    assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path) && !loaded.one_kill_evo && loaded.tactical_reload);
     FILE *file = _wfopen(path, L"wb");
     assert(file);
     assert(fputs("\xef\xbb\xbf[flatline_evo]\r\noptic=1\noptic=99\nads_vk=0x02\n"
                  "optic_vk=0x42 ; B\nads_toggle=nonsense\nfov_zoom=0\nfuture=17\none_kill_evo=2\none_kill_evo=on\n", file) >= 0);
     assert(fclose(file) == 0);
-    ads_config_evo_vol_pct_set(0);
+    ads_config_evo_vol_pct_set(WEAPON_FLATLINE, 0);
     loaded.one_kill_evo = true;
-    ads_config_low_ammo_cue_set(false);
-    assert(ads_config_load_ini(&loaded, path));
-    assert(ads_config_low_ammo_cue_get());
-    assert(ads_config_evo_vol_pct_get() == 100);
+    ads_config_low_ammo_cue_set(WEAPON_FLATLINE, false);
+    assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path));
+    assert(ads_config_low_ammo_cue_get(WEAPON_FLATLINE));
+    assert(ads_config_evo_vol_pct_get(WEAPON_FLATLINE) == 100);
     assert(loaded.optic == 1 && loaded.ads_vk == 0x06 && loaded.optic_vk == 'B' &&
            !loaded.ads_toggle && !loaded.fov_zoom && !loaded.one_kill_evo && loaded.tactical_reload);
     assert(loaded.skin_variant == 0 && loaded.metal_pct == 100 && loaded.gloss_pct == 100);
@@ -1411,17 +1408,17 @@ static void test_ini(void)
     for (unsigned i = 0; i < sizeof(appearance_cases) / sizeof(*appearance_cases); ++i) {
         file = _wfopen(path, L"wb");
         assert(file && fputs(appearance_cases[i].settings, file) >= 0 && fclose(file) == 0);
-        assert(ads_config_load_ini(&loaded, path));
+        assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path));
         assert(loaded.skin_variant == appearance_cases[i].skin &&
                loaded.metal_pct == appearance_cases[i].metal && loaded.gloss_pct == appearance_cases[i].gloss);
     }
     file = _wfopen(path, L"wb");
     assert(file && fputs("b05_shader=0\ndark_bright_pct=113\n", file) >= 0 && fclose(file) == 0);
-    assert(ads_config_load_ini(&loaded, path));
-    assert(ads_config_dark_bright_pct_get() == 110 && ads_config_vfx_bright_pct_get() == 100);
+    assert(ads_config_load_ini(WEAPON_FLATLINE, &loaded, path));
+    assert(ads_config_dark_bright_pct_get(WEAPON_FLATLINE) == 110 && ads_config_vfx_bright_pct_get(WEAPON_FLATLINE) == 100);
     assert(_wremove(path) == 0);
     loaded.optic = 1;
-    assert(!ads_config_load_ini(&loaded, path) && loaded.optic == 1);
+    assert(!ads_config_load_ini(WEAPON_FLATLINE, &loaded, path) && loaded.optic == 1);
     puts("PASS Unicode-path INI round trip, appearance defaults, clamps and metallic quantization");
 }
 
@@ -1551,8 +1548,8 @@ static void test_render_attachments(void)
 static void test_locomotion_and_kill_status(void)
 {
     AdsConfig cfg;
-    ads_config_defaults(&cfg);
-    assert(ads_config_sprint_anim_get() && ads_config_crouch_anim_get() && ads_config_kill_feedback_get());
+    ads_config_defaults(WEAPON_FLATLINE, &cfg);
+    assert(ads_config_sprint_anim_get(WEAPON_FLATLINE) && ads_config_crouch_anim_get(WEAPON_FLATLINE) && ads_config_kill_feedback_get(WEAPON_FLATLINE));
 
     AdsLocoState s;
     ads_loco_reset(&s);
@@ -1873,15 +1870,15 @@ static void test_locomotion_and_kill_status(void)
     // INI persistence for sprint_anim, crouch_anim, and kill_feedback.
     wchar_t temp[MAX_PATH], path[MAX_PATH];
     assert(GetTempPathW(MAX_PATH, temp) > 0 && GetTempFileNameW(temp, L"loc", 0, path));
-    ads_config_sprint_anim_set(false);
-    ads_config_crouch_anim_set(false);
-    ads_config_kill_feedback_set(false);
-    assert(ads_config_save_ini(&cfg, path));
-    ads_config_defaults(&cfg);
-    assert(ads_config_sprint_anim_get() && ads_config_crouch_anim_get() && ads_config_kill_feedback_get());
-    assert(ads_config_load_ini(&cfg, path));
-    assert(!ads_config_sprint_anim_get() && !ads_config_crouch_anim_get() && !ads_config_kill_feedback_get());
-    ads_config_defaults(&cfg);
+    ads_config_sprint_anim_set(WEAPON_FLATLINE, false);
+    ads_config_crouch_anim_set(WEAPON_FLATLINE, false);
+    ads_config_kill_feedback_set(WEAPON_FLATLINE, false);
+    assert(ads_config_save_ini(WEAPON_FLATLINE, &cfg, path));
+    ads_config_defaults(WEAPON_FLATLINE, &cfg);
+    assert(ads_config_sprint_anim_get(WEAPON_FLATLINE) && ads_config_crouch_anim_get(WEAPON_FLATLINE) && ads_config_kill_feedback_get(WEAPON_FLATLINE));
+    assert(ads_config_load_ini(WEAPON_FLATLINE, &cfg, path));
+    assert(!ads_config_sprint_anim_get(WEAPON_FLATLINE) && !ads_config_crouch_anim_get(WEAPON_FLATLINE) && !ads_config_kill_feedback_get(WEAPON_FLATLINE));
+    ads_config_defaults(WEAPON_FLATLINE, &cfg);
     assert(DeleteFileW(path));
 
     // Kill status dedup for Special Infected / Tank / Witch feedback.
@@ -2142,8 +2139,43 @@ static void test_shells(void)
     puts("PASS shell trajectory, spin, overflow, expiry and reset");
 }
 
+static void test_vent_retract(void)
+{
+    for (unsigned stage=1;stage<=3;stage++) {
+        EvoState s={.stage=stage}, dest={0};
+        float before[EVO_VENT_COUNT];
+        evo_tick(&s,.37f);
+        memcpy(before,s.vent_poses,sizeof(before));
+        evo_reset_score(&s);
+        evo_tick(&s,0);
+        evo_retract_vents(&s,before);
+        evo_tick(&s,0);
+        assert(!memcmp(before,s.vent_poses,sizeof(before)) && s.stage==0 && !s.fx_active);
+        evo_tick(&s,.125f);
+        evo_tick(&dest,.125f);
+        float delta=0;
+        for(unsigned i=0;i<EVO_VENT_COUNT;i++){
+            near(s.vent_poses[i],.5f*(before[i]+dest.vent_poses[i]),1e-6);
+            delta+=fabsf(s.vent_poses[i]-before[i]);
+        }
+        assert(delta>0);
+        evo_tick(&s,.125f);
+        evo_tick(&dest,.125f);
+        assert(!memcmp(dest.vent_poses,s.vent_poses,sizeof(before)) && s.retract_left==0);
+        evo_retract_vents(&s,before);
+        s.score=EVO_POINTS_PER_TIER;
+        evo_sync_tier_pts(&s,EVO_POINTS_PER_TIER);
+        assert(s.stage==1 && s.retract_left==0);
+        evo_retract_vents(&s,before);
+        evo_reset_score(&s);
+        assert(!s.retract_left);
+    }
+    puts("PASS Flatline 14 vents stages 1/2/3 to 0 start, midpoint, finish and cancellation");
+}
+
 int main(void)
 {
+    test_vent_retract();
     test_shells();
     test_boss_precedence();
     test_lyt();

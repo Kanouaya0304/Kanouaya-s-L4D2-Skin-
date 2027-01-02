@@ -6,10 +6,8 @@
 #include "vent_anim_data.h"
 #include "../../stage1_v1/vm_seq_ids.h"
 
-// Select the extended INI fields and optic table while holding the plugin lock.
-// The caller owns one AdsConfig per weapon; restore the returned slot after menu I/O.
-bool ads_select_r99(bool enabled);
-bool ads_is_r99(void);
+#include "weapon_id.h"
+
 int r99_overlay_sequence(int seq, bool tactical, bool to_ads);
 
 enum { ADS_OPTIC_COUNT = 3, ADS_KEY_COUNT = 6 };
@@ -48,6 +46,7 @@ typedef struct {
     int skin_variant, metal_pct, gloss_pct;
     bool ads_toggle, fov_zoom;
     bool one_kill_evo, tactical_reload;
+    WeaponId weapon;
 } AdsConfig;
 
 typedef struct {
@@ -105,43 +104,43 @@ enum { ADS_EVO_TIER, ADS_EVO_COMMON, ADS_EVO_SPECIAL, ADS_EVO_BOSS, ADS_EVO_FIEL
 extern const unsigned ads_evo_options[ADS_EVO_FIELDS][ADS_EVO_OPTIONS];
 typedef struct { int step, large_step, limit; } AdsPointRange;
 extern const AdsPointRange ads_point_ranges[ADS_EVO_FIELDS];
-unsigned ads_config_evo_pts_get(unsigned field);
-void ads_config_evo_pts_set(unsigned field, unsigned value);
-bool ads_config_evo_max_stage_fx_get(void);
-void ads_config_evo_max_stage_fx_set(bool enabled);
-bool ads_config_indep_gunfire_get(void);
-void ads_config_indep_gunfire_set(bool enabled);
-int ads_config_gunfire_preset_get(void);
-void ads_config_gunfire_preset_set(int preset);
-int ads_config_gunfire_vol_pct_get(void);
-void ads_config_gunfire_vol_pct_set(int pct);
-int ads_config_dark_bright_pct_get(void);
-void ads_config_dark_bright_pct_set(int pct);
-int ads_config_vfx_bright_pct_get(void);
-void ads_config_vfx_bright_pct_set(int pct);
-int ads_config_evo_vol_pct_get(void);
-void ads_config_evo_vol_pct_set(int pct);
-bool ads_config_low_ammo_cue_get(void);
-void ads_config_low_ammo_cue_set(bool enabled);
-void ads_config_low_ammo_cue_reset_default(void);
-bool ads_config_sprint_anim_get(void);
-void ads_config_sprint_anim_set(bool enabled);
-bool ads_config_crouch_anim_get(void);
-void ads_config_crouch_anim_set(bool enabled);
+unsigned ads_config_evo_pts_get(WeaponId weapon, unsigned field);
+void ads_config_evo_pts_set(WeaponId weapon, unsigned field, unsigned value);
+bool ads_config_evo_max_stage_fx_get(WeaponId weapon);
+void ads_config_evo_max_stage_fx_set(WeaponId weapon, bool enabled);
+bool ads_config_indep_gunfire_get(WeaponId weapon);
+void ads_config_indep_gunfire_set(WeaponId weapon, bool enabled);
+int ads_config_gunfire_preset_get(WeaponId weapon);
+void ads_config_gunfire_preset_set(WeaponId weapon, int preset);
+int ads_config_gunfire_vol_pct_get(WeaponId weapon);
+void ads_config_gunfire_vol_pct_set(WeaponId weapon, int pct);
+int ads_config_dark_bright_pct_get(WeaponId weapon);
+void ads_config_dark_bright_pct_set(WeaponId weapon, int pct);
+int ads_config_vfx_bright_pct_get(WeaponId weapon);
+void ads_config_vfx_bright_pct_set(WeaponId weapon, int pct);
+int ads_config_evo_vol_pct_get(WeaponId weapon);
+void ads_config_evo_vol_pct_set(WeaponId weapon, int pct);
+bool ads_config_low_ammo_cue_get(WeaponId weapon);
+void ads_config_low_ammo_cue_set(WeaponId weapon, bool enabled);
+void ads_config_low_ammo_cue_reset_default(WeaponId weapon);
+bool ads_config_sprint_anim_get(WeaponId weapon);
+void ads_config_sprint_anim_set(WeaponId weapon, bool enabled);
+bool ads_config_crouch_anim_get(WeaponId weapon);
+void ads_config_crouch_anim_set(WeaponId weapon, bool enabled);
 enum { R99_THREAT_OFF = 0, R99_THREAT_ALL = 1, R99_THREAT_SPECIAL = 2, R99_THREAT_MODES = 3 };
-int ads_config_threat_mode_get(void);
-void ads_config_threat_mode_set(int mode);
-bool ads_config_kill_feedback_get(void);
-void ads_config_kill_feedback_set(bool enabled);
+int ads_config_threat_mode_get(WeaponId weapon);
+void ads_config_threat_mode_set(WeaponId weapon, int mode);
+bool ads_config_kill_feedback_get(WeaponId weapon);
+void ads_config_kill_feedback_set(WeaponId weapon, bool enabled);
 typedef struct {
     bool start_max, random_skin;
     unsigned skins_used;
 } ChapterOptions;
-ChapterOptions *ads_chapter_options(void);
-bool ads_r99_rotate_skin(AdsConfig *cfg,unsigned skin_count);
-void ads_config_defaults(AdsConfig *cfg);
-bool ads_config_load_ini(AdsConfig *cfg, const wchar_t *path);
-bool ads_config_save_ini(const AdsConfig *cfg, const wchar_t *path);
+ChapterOptions *ads_chapter_options(WeaponId weapon);
+bool ads_r99_rotate_skin(WeaponId weapon, AdsConfig *cfg,unsigned skin_count);
+void ads_config_defaults(WeaponId weapon, AdsConfig *cfg);
+bool ads_config_load_ini(WeaponId weapon, AdsConfig *cfg, const wchar_t *path);
+bool ads_config_save_ini(WeaponId weapon, const AdsConfig *cfg, const wchar_t *path);
 void ads_reset(AdsState *s, const AdsConfig *cfg);
 AdsEvents ads_tick(AdsState *s, AdsConfig *cfg, AdsInput input);
 void ads_trigger_recoil(AdsState *s);
@@ -233,6 +232,7 @@ typedef struct {
     bool crouch_enabled;
     bool crouch_blocked;
     float ads_eased;
+    WeaponId weapon;
 } AdsLocoInput;
 
 void ads_loco_reset(AdsLocoState *s);

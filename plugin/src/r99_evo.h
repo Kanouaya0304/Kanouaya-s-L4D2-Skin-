@@ -8,6 +8,7 @@
 #include <string.h>
 
 enum { R99_EVO_PANEL_COUNT = 24 };
+typedef struct { float t[3], q[4], s[3]; } R99PanelTRS;
 
 typedef struct {
     unsigned stage;
@@ -19,6 +20,7 @@ typedef struct {
     unsigned blend_from_stage;
     float blend_elapsed;
     float blend_duration;
+    R99PanelTRS retract_from[R99_EVO_PANEL_COUNT];
     float emissive_cur;
     float glitch_activity; /* 0..1 instantaneous mechanical glitch activity for VFX sync */
 } R99PanelState;
